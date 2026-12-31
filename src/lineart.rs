@@ -614,7 +614,7 @@ pub fn build_svg(
     ));
 
     let specs = [
-        ("04_Hidden_Lines", &mapped.hidden, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75),
+        ("04_Hidden_Dashed", &mapped.hidden, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75),
         ("03_Smooth_Tangent", &mapped.smooth, vis.smooth, "#6B7280", 1.0 * weight_scale, None, 0.85),
         ("02_Sharp_Edges", &mapped.sharp, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0),
         ("01_Silhouette", &mapped.silhouette, vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0),
@@ -700,7 +700,7 @@ pub fn build_svg_batch(
         s.push_str(&format!("  <g id=\"{}\">\n", safe_id));
 
         let specs = [
-            ("04_Hidden_Lines", &snap.layers.hidden, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75),
+            ("04_Hidden_Dashed", &snap.layers.hidden, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75),
             ("03_Smooth_Tangent", &snap.layers.smooth, vis.smooth, "#6B7280", 1.0 * weight_scale, None, 0.85),
             ("02_Sharp_Edges", &snap.layers.sharp, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0),
             ("01_Silhouette", &snap.layers.silhouette, vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0),
@@ -754,7 +754,7 @@ pub fn build_affinity_js(
     let empty: Vec<Vec<Pt2>> = Vec::new();
     let payload = serde_json::json!({
         "hidden": {
-            "name": "04_Hidden_Lines",
+            "name": "04_Hidden_Dashed",
             "rgba": [156, 163, 175, 255],
             "weight": 1.15 * weight_scale,
             "dash": [6, 5],
@@ -815,11 +815,8 @@ if (!doc) {{
   doc = Document.create(o);
 }}
 
-const dpiScale = Math.max(1.0, (doc.widthPixels || CANVAS_W) / 1200);
-const created = [];
-for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
-  const spec = LAYERS[key];
-  if (!spec.polylines || spec.polylines.length === 0) continue;
+function addLayerGroup(spec, dpiScale) {{
+  if (!spec.polylines || spec.polylines.length === 0) return null;
   const [r, g, b, a] = spec.rgba;
   const strokeFill = FillDescriptor.createSolid(RGBA8(r, g, b, a), BlendMode.Normal);
   const styleOpts = {{
@@ -837,21 +834,47 @@ for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
   const lineStyle = LineStyleDescriptor.create(LineStyle.create(styleOpts), {{
     strokeAlignment: StrokeAlignment.Centre
   }});
-  const poly = PolyCurve.create();
-  for (const pl of spec.polylines) {{
-    if (pl.length < 2) continue;
-    const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
-    for (let i = 1; i < pl.length; i++) cb.lineToXY(pl[i][0], pl[i][1]);
-    poly.addCurve(cb.createCurve());
-  }}
+
+  // Keep curves individually editable inside a dedicated Affinity Group per layer
+  // (chunk into sub-curves if a layer exceeds 350 paths so Affinity stays responsive)
+  const chunkSize = spec.polylines.length > 350 ? Math.ceil(spec.polylines.length / 60) : 1;
   const builder = AddChildNodesCommandBuilder.create();
-  builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
-  doc.executeCommand(builder.createCommand(true, NodeChildType.Main));
-  const added = doc.selection.firstNode;
-  if (added) {{
-    doc.setLayerDescription(spec.name, added);
-    created.push(added);
+  let nodeCount = 0;
+  for (let start = 0; start < spec.polylines.length; start += chunkSize) {{
+    const poly = PolyCurve.create();
+    const end = Math.min(spec.polylines.length, start + chunkSize);
+    let addedAny = false;
+    for (let j = start; j < end; j++) {{
+      const pl = spec.polylines[j];
+      if (!pl || pl.length < 2) continue;
+      const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
+      for (let i = 1; i < pl.length; i++) cb.lineToXY(pl[i][0], pl[i][1]);
+      poly.addCurve(cb.createCurve());
+      addedAny = true;
+    }}
+    if (addedAny) {{
+      builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+      nodeCount++;
+    }}
   }}
+  if (nodeCount === 0) return null;
+  doc.executeCommand(builder.createCommand(true, NodeChildType.Main));
+  const sel = doc.selection;
+  if (nodeCount > 1) {{
+    doc.groupNodes(sel);
+  }}
+  const groupNode = doc.selection.firstNode;
+  if (groupNode) {{
+    doc.setLayerDescription(spec.name, groupNode);
+  }}
+  return groupNode;
+}}
+
+const dpiScale = Math.max(1.0, (doc.widthPixels || CANVAS_W) / 1200);
+const created = [];
+for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
+  const g = addLayerGroup(LAYERS[key], dpiScale);
+  if (g) created.push(g);
 }}
 if (created.length > 1) {{
   doc.selection = created;
@@ -927,7 +950,7 @@ pub fn build_affinity_batch_js(
         items_json.push(serde_json::json!({
             "groupName": format!("Plasticity_{}", snap.name.replace('"', "").replace('\'', "")),
             "layers": {
-                "hidden": { "name": "04_Hidden_Lines", "rgba": [156,163,175,255], "weight": 1.15 * weight_scale, "dash": [6,5], "polylines": map_group(&snap.layers.hidden, vis.hidden) },
+                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156,163,175,255], "weight": 1.15 * weight_scale, "dash": [6,5], "polylines": map_group(&snap.layers.hidden, vis.hidden) },
                 "smooth": { "name": "03_Smooth_Tangent", "rgba": [107,114,128,255], "weight": 1.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_group(&snap.layers.smooth, vis.smooth) },
                 "sharp": { "name": "02_Sharp_Edges", "rgba": [24,24,27,255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_group(&snap.layers.sharp, vis.sharp) },
                 "silhouette": { "name": "01_Silhouette", "rgba": [9,9,11,255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_group(&snap.layers.silhouette, vis.silhouette) }
@@ -992,16 +1015,31 @@ for (const item of ITEMS) {{
     const lineStyle = LineStyleDescriptor.create(LineStyle.create(styleOpts), {{
       strokeAlignment: StrokeAlignment.Centre
     }});
-    const poly = PolyCurve.create();
-    for (const pl of spec.polylines) {{
-      if (pl.length < 2) continue;
-      const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
-      for (let i = 1; i < pl.length; i++) cb.lineToXY(pl[i][0], pl[i][1]);
-      poly.addCurve(cb.createCurve());
-    }}
+    const chunkSize = spec.polylines.length > 350 ? Math.ceil(spec.polylines.length / 60) : 1;
     const builder = AddChildNodesCommandBuilder.create();
-    builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+    let nodeCount = 0;
+    for (let start = 0; start < spec.polylines.length; start += chunkSize) {{
+      const poly = PolyCurve.create();
+      const end = Math.min(spec.polylines.length, start + chunkSize);
+      let addedAny = false;
+      for (let j = start; j < end; j++) {{
+        const pl = spec.polylines[j];
+        if (!pl || pl.length < 2) continue;
+        const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
+        for (let i = 1; i < pl.length; i++) cb.lineToXY(pl[i][0], pl[i][1]);
+        poly.addCurve(cb.createCurve());
+        addedAny = true;
+      }}
+      if (addedAny) {{
+        builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+        nodeCount++;
+      }}
+    }}
+    if (nodeCount === 0) continue;
     doc.executeCommand(builder.createCommand(true, NodeChildType.Main));
+    if (nodeCount > 1) {{
+      doc.groupNodes(doc.selection);
+    }}
     const added = doc.selection.firstNode;
     if (added) {{
       doc.setLayerDescription(spec.name, added);
@@ -1093,7 +1131,7 @@ mod tests {
         let vis = LayerVisibility::default();
         let svg = build_svg(&snap, &vis, 1.0, 1600.0, 900.0);
         assert!(svg.contains("01_Silhouette"));
-        assert!(svg.contains("04_Hidden_Lines"));
+        assert!(svg.contains("04_Hidden_Dashed"));
         let js = build_affinity_js(&snap, &vis, 1.0, 2480.0, 3508.0, None);
         assert!(js.contains("PolyCurveNodeDefinition"));
         assert!(js.contains("01_Silhouette"));

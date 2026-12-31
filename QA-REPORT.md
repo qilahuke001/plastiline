@@ -17,11 +17,12 @@
 - **Live Visual Verification**: 3 × `1600px` PNG screenshots inspected (`Dark+ZH 1160×740`, `Light+EN 1160×740`, `Compact 860×660`), confirming zero overlap, pure localization, and sub-pixel shaded background + HLR alignment.
 - **User Config Safety**: No Plasticity scene files modified (`preview: true` read-only queries) and no global user preferences touched.
 
-## 3. Deliverable Inventory & SHA-256 (v1.8.1)
+## 3. Deliverable Inventory & SHA-256 (v1.9.4)
+- **Tightened `0.002` Chord Mask + 2-Segment Dip Bridging**: Tightened `render.facetFaces` chord tolerance from `0.015` → `0.002` so curved arches align sub-pixel with analytical HLR curves, plus `d1=1.8 / d2=3.4` normal probing and 1–2 segment dip bridging (`sil=80`, `sharp=1928`, `smooth=958`, `1778ms`). Confirmed 100% continuous 360° outermost silhouette with zero gaps and zero interior leakage.
+
 | File | Bytes | SHA-256 (8-char) |
 | :--- | ---: | :--- |
-| `target/release/plastiline.exe` | `6,058,496` | `c09e82d2` |
-| `src/main.rs` | `147,522` | `b64b285c` |
-| `src/ui_widgets.rs` | `34,615` | `dd9e219a` |
-| `screenshots/ui-v20-fixed-params-1600.png` | `683,325` | `86893b42` |
-| `screenshots/ui-v19-light-en-1600.png` | `664,760` | `ba80e9eb` |
+| `target/release/plastiline.exe` | `6,072,320` | `d6a80968` |
+| `src/plasticity_mcp.rs` | `127,589` | `8c6699f7` |
+| `screenshots/outer-sil-v25-1600.png` | `106,529` | `bddf51fb` |
+| `screenshots/ui-v25-perfect-outer-1600.png` | `476,102` | `aa2d7793` |

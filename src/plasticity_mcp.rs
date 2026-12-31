@@ -1059,8 +1059,8 @@ return {
                 bg_svg.push_str("    </g>\n");
                 if !shaded_overlays.is_empty() {
                     svg = svg.replacen(
-                        "<g clip-path=\"url(#vp_clip)\">\n",
-                        &format!("<g clip-path=\"url(#vp_clip)\">\n{}", bg_svg),
+                        "<g id=\"PLASTILINE_Drawing\" clip-path=\"url(#vp_clip)\">\n",
+                        &format!("<g id=\"PLASTILINE_Drawing\" clip-path=\"url(#vp_clip)\">\n{}", bg_svg),
                         1,
                     );
                 }
@@ -1716,6 +1716,171 @@ let edgeCount = 0;
 const maxPreviewHidden = 12000;
 const shadedBoxes = [];
 
+// Precompute per-face average normals + keep mesh triangles for 2D outermost-exterior silhouette mask
+const faceNorm = new Map();
+let meshPos = null;
+let meshIdx = null;
+try {
+  const ff = render.facetFaces(bodyIds, { curveChordTolerance: 0.002 });
+  const fIds = (ff && ff.faces && ff.faces.ids) || [];
+  const fNorms = (ff && ff.faces && ff.faces.normals) || [];
+  const fIdx = (ff && ff.faces && ff.faces.indices) || [];
+  const fGroups = (ff && ff.faces && ff.faces.groups) || [];
+  meshPos = (ff && ff.faces && ff.faces.positions) || null;
+  meshIdx = fIdx.length ? fIdx : null;
+  for (let fi = 0; fi < fIds.length; fi++) {
+    const start = fGroups[fi * 2];
+    const count = fGroups[fi * 2 + 1];
+    if (!count) continue;
+    let nx = 0, ny = 0, nz = 0;
+    const step = Math.max(1, Math.floor(count / 12));
+    for (let k = start; k < start + count; k += step) {
+      const vi = fIdx[k] * 3;
+      nx += fNorms[vi]; ny += fNorms[vi + 1]; nz += fNorms[vi + 2];
+    }
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-6) faceNorm.set(fIds[fi], [nx / len, ny / len, nz / len]);
+  }
+} catch (_e) {}
+
+// Build a 2D flood-filled EXTERIOR background mask from the projected 3D triangles.
+// Pixels outside the outermost silhouette have ext===1; interior holes & internal overlapping parts have ext===0.
+function buildExteriorMask(viewMat, invS, cx, cy, pxScale) {
+  if (!meshPos || !meshIdx || meshPos.length < 9 || meshIdx.length < 3) return null;
+  const rx = viewMat[0], ry = viewMat[1], rz = viewMat[2];
+  const ux = viewMat[4], uy = viewMat[5], uz = viewMat[6];
+  const ex = viewMat[12], ey = viewMat[13], ez = viewMat[14];
+  const nVerts = Math.floor(meshPos.length / 3);
+  const px = new Float32Array(nVerts);
+  const py = new Float32Array(nVerts);
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  const kScale = invS * pxScale;
+  for (let i = 0; i < nVerts; i++) {
+    const o = i * 3;
+    const dx = meshPos[o] - ex, dy = meshPos[o + 1] - ey, dz = meshPos[o + 2] - ez;
+    const sx = cx + (dx * rx + dy * ry + dz * rz) * kScale;
+    const sy = cy + (dx * ux + dy * uy + dz * uz) * kScale;
+    px[i] = sx; py[i] = sy;
+    if (sx < minX) minX = sx; if (sx > maxX) maxX = sx;
+    if (sy < minY) minY = sy; if (sy > maxY) maxY = sy;
+  }
+  const spanX = maxX - minX, spanY = maxY - minY;
+  if (!(spanX > 1e-4 && spanY > 1e-4)) return null;
+  const PAD = 6;
+  const MAX_G = 800;
+  const scale = (MAX_G - PAD * 2) / Math.max(spanX, spanY);
+  const gw = Math.max(48, Math.min(MAX_G, Math.ceil(spanX * scale) + PAD * 2 + 1));
+  const gh = Math.max(48, Math.min(MAX_G, Math.ceil(spanY * scale) + PAD * 2 + 1));
+  const occ = new Uint8Array(gw * gh);
+
+  for (let t = 0; t + 2 < meshIdx.length; t += 3) {
+    const i0 = meshIdx[t], i1 = meshIdx[t + 1], i2 = meshIdx[t + 2];
+    const x0 = (px[i0] - minX) * scale + PAD, y0 = (py[i0] - minY) * scale + PAD;
+    const x1 = (px[i1] - minX) * scale + PAD, y1 = (py[i1] - minY) * scale + PAD;
+    const x2 = (px[i2] - minX) * scale + PAD, y2 = (py[i2] - minY) * scale + PAD;
+    let bx0 = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
+    let bx1 = Math.min(gw - 1, Math.ceil(Math.max(x0, x1, x2)));
+    let by0 = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
+    let by1 = Math.min(gh - 1, Math.ceil(Math.max(y0, y1, y2)));
+    const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (Math.abs(area) < 1e-5) {
+      occ[Math.min(gh - 1, Math.max(0, Math.round(y0))) * gw + Math.min(gw - 1, Math.max(0, Math.round(x0)))] = 1;
+      occ[Math.min(gh - 1, Math.max(0, Math.round(y1))) * gw + Math.min(gw - 1, Math.max(0, Math.round(x1)))] = 1;
+      occ[Math.min(gh - 1, Math.max(0, Math.round(y2))) * gw + Math.min(gw - 1, Math.max(0, Math.round(x2)))] = 1;
+      continue;
+    }
+    const invA = 1.0 / area;
+    for (let gy = by0; gy <= by1; gy++) {
+      const pyc = gy + 0.5;
+      const row = gy * gw;
+      for (let gx = bx0; gx <= bx1; gx++) {
+        if (occ[row + gx]) continue;
+        const pxc = gx + 0.5;
+        const w0 = ((x1 - pxc) * (y2 - pyc) - (x2 - pxc) * (y1 - pyc)) * invA;
+        const w1 = ((x2 - pxc) * (y0 - pyc) - (x0 - pxc) * (y2 - pyc)) * invA;
+        const w2 = 1.0 - w0 - w1;
+        if (w0 >= -0.01 && w1 >= -0.01 && w2 >= -0.01) {
+          occ[row + gx] = 1;
+        }
+      }
+    }
+  }
+
+  // BFS flood-fill exterior from border pixel (0, 0)
+  const ext = new Uint8Array(gw * gh);
+  const queue = new Int32Array(gw * gh);
+  let qh = 0, qt = 0;
+  ext[0] = 1;
+  queue[qt++] = 0;
+  while (qh < qt) {
+    const idx = queue[qh++];
+    const gx = idx % gw;
+    const gy = (idx - gx) / gw;
+    if (gx > 0 && !occ[idx - 1] && !ext[idx - 1]) { ext[idx - 1] = 1; queue[qt++] = idx - 1; }
+    if (gx + 1 < gw && !occ[idx + 1] && !ext[idx + 1]) { ext[idx + 1] = 1; queue[qt++] = idx + 1; }
+    if (gy > 0 && !occ[idx - gw] && !ext[idx - gw]) { ext[idx - gw] = 1; queue[qt++] = idx - gw; }
+    if (gy + 1 < gh && !occ[idx + gw] && !ext[idx + gw]) { ext[idx + gw] = 1; queue[qt++] = idx + gw; }
+  }
+
+  const isExtAt = (gx, gy) => {
+    const ix = Math.round(gx), iy = Math.round(gy);
+    if (ix < 0 || ix >= gw || iy < 0 || iy >= gh) return 1;
+    return ext[iy * gw + ix];
+  };
+
+  return {
+    gw, gh, minX, minY, scale, PAD, ext,
+    // Strict normal-side exterior test for a single 2D segment (ax,ay)->(bx,by).
+    // Returns true iff one normal side (at 1.6 & 3.2 grid cells) is open exterior air (ext===1)
+    // while the opposite side (at 1.6 cells) is solid interior (ext===0).
+    isSegExterior(ax, ay, bx, by) {
+      const tx = bx - ax, ty = by - ay;
+      const tl = Math.hypot(tx, ty);
+      if (tl < 1e-5) return false;
+      const nx = -ty / tl, ny = tx / tl;
+      const d1 = 1.8, d2 = 3.4;
+      // Sample 3 points along long segments (25%, 50%, 75%) or midpoint for short segments
+      const fracs = (tl * scale > 6.0) ? [0.25, 0.5, 0.75] : [0.5];
+      let hits = 0;
+      for (const f of fracs) {
+        const mx = (ax + tx * f - minX) * scale + PAD;
+        const my = (ay + ty * f - minY) * scale + PAD;
+        const p1 = isExtAt(mx + nx * d1, my + ny * d1);
+        const p2 = isExtAt(mx + nx * d2, my + ny * d2);
+        const m1 = isExtAt(mx - nx * d1, my - ny * d1);
+        const m2 = isExtAt(mx - nx * d2, my - ny * d2);
+        if (((p1 && p2) && !m1) || ((m1 && m2) && !p1)) hits++;
+      }
+      return hits * 2 >= fracs.length;
+    }
+  };
+}
+
+const convCache = new Map();
+function ensureConvexities(meta, nRows) {
+  const missing = [];
+  const seen = new Set();
+  for (let i = 0; i < nRows; i++) {
+    const o = i * 13;
+    if (meta[o + 8] !== 1007 && meta[o + 5] === 2006) {
+      const eId = meta[o + 2];
+      if (!convCache.has(eId) && !seen.has(eId)) {
+        seen.add(eId);
+        missing.push(eId);
+      }
+    }
+  }
+  if (missing.length > 0) {
+    try {
+      const res = ev.edgesConvexities(missing);
+      const arr = (res && res.convexities) || [];
+      for (let i = 0; i < missing.length && i < arr.length; i++) {
+        convCache.set(missing[i], arr[i]);
+      }
+    } catch (_e) {}
+  }
+}
+
 for (const vt of viewTasks) {
   const prevSilLen = preview.silhouette.length;
   const prevSharpLen = preview.sharp.length;
@@ -1733,9 +1898,83 @@ for (const vt of viewTasks) {
   const geo = hlr.geo;
   const meta = hlr.meta;
   const nRows = Math.floor(meta.length / 13);
+  ensureConvexities(meta, nRows);
+  const vdx = vt.dir[0], vdy = vt.dir[1], vdz = vt.dir[2];
+  const extMask = buildExteriorMask(viewMat, 1.0 / vt.S, vt.cx, vt.cy, pxScale);
+
+  // Emit a curve with per-segment outermost-exterior splitting:
+  // - Pure exterior curves keep their exact original SVG path in "silhouette"
+  // - Pure interior curves keep their exact original SVG path in "sharp"/"smooth"
+  // - Mixed curves (e.g., an arch that starts on the outer rim and curves inside) are split
+  //   cleanly at the exact exterior/interior transition so the outer silhouette NEVER breaks!
+  const emitClassified = (rawLayer, isSmoothCand, pts, origSvgD) => {
+    const pushOne = (lyr, dStr, plPts) => {
+      svgPaths[lyr].push(dStr);
+      edgeCount++;
+      if (lyr !== "hidden" || preview.hidden.length < maxPreviewHidden) {
+        const targetPl = lyr === "hatching" ? preview.smooth : preview[lyr];
+        if (plPts && plPts.length >= 2) targetPl.push(plPts);
+      }
+    };
+    if (!extMask || rawLayer === "hidden" || rawLayer === "hatching" || !pts || pts.length < 2) {
+      pushOne(rawLayer, origSvgD, pts);
+      return;
+    }
+    const nSeg = pts.length - 1;
+    const flags = new Uint8Array(nSeg);
+    let extCount = 0;
+    for (let k = 0; k < nSeg; k++) {
+      if (extMask.isSegExterior(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1])) {
+        flags[k] = 1;
+        extCount++;
+      }
+    }
+    // Denoise isolated 1- or 2-segment dips/spikes on multi-segment curves
+    if (nSeg >= 3) {
+      for (let k = 1; k < nSeg - 1; k++) {
+        if (flags[k] !== flags[k - 1] && flags[k - 1] === flags[k + 1]) {
+          if (flags[k]) extCount--; else extCount++;
+          flags[k] = flags[k - 1];
+        }
+      }
+    }
+    if (nSeg >= 4) {
+      for (let k = 1; k < nSeg - 2; k++) {
+        if (flags[k - 1] === 1 && flags[k] === 0 && flags[k + 1] === 0 && flags[k + 2] === 1) {
+          flags[k] = 1; flags[k + 1] = 1; extCount += 2;
+        }
+      }
+    }
+    const innerLayer = isSmoothCand ? "smooth" : "sharp";
+    if (extCount === nSeg) {
+      pushOne("silhouette", origSvgD, pts);
+      return;
+    }
+    if (extCount === 0) {
+      pushOne(innerLayer, origSvgD, pts);
+      return;
+    }
+    // Mixed curve: split into contiguous exterior ("silhouette") and interior (innerLayer) runs
+    let runStart = 0;
+    while (runStart < nSeg) {
+      const fVal = flags[runStart];
+      let runEnd = runStart + 1;
+      while (runEnd < nSeg && flags[runEnd] === fVal) runEnd++;
+      const subPts = pts.slice(runStart, runEnd + 1);
+      let subD = `M${f2(subPts[0][0])} ${f2(H - subPts[0][1])}`;
+      for (let j = 1; j < subPts.length; j++) {
+        subD += ` L${f2(subPts[j][0])} ${f2(H - subPts[j][1])}`;
+      }
+      pushOne(fVal ? "silhouette" : innerLayer, subD, subPts);
+      runStart = runEnd;
+    }
+  };
 
   for (let i = 0; i < nRows; i++) {
     const o = i * 13;
+    const eId = meta[o + 2];
+    const fA = meta[o + 3];
+    const fB = meta[o + 4];
     const c5 = meta[o + 5];
     const c7 = meta[o + 7];
     const c8 = meta[o + 8];
@@ -1744,15 +1983,36 @@ for (const vt of viewTasks) {
     const len = meta[o + 12];
     if (len <= 0) continue;
 
-    const layer = (c8 === 1007)
-      ? "hidden"
-      : (c5 >= 2008)
-        ? "hatching"
-        : (c5 === 2007)
-          ? "silhouette"
-          : (c9 === 1017)
-            ? "smooth"
-            : "sharp";
+    let layer;
+    let isSmoothCand = false;
+    if (c8 === 1007) {
+      layer = "hidden";
+    } else if (c5 >= 2008) {
+      layer = "hatching";
+    } else if (c5 === 2007) {
+      layer = "silhouette";
+    } else {
+      const nA = faceNorm.get(fA);
+      const nB = faceNorm.get(fB);
+      let isSil = (fA === 0 || fB === 0);
+      let dihedralDeg = 90.0;
+      if (nA && nB) {
+        const dA = nA[0] * vdx + nA[1] * vdy + nA[2] * vdz;
+        const dB = nB[0] * vdx + nB[1] * vdy + nB[2] * vdz;
+        if ((dA > 0.015 && dB < -0.015) || (dA < -0.015 && dB > 0.015)) {
+          isSil = true;
+        }
+        const cosD = Math.max(-1, Math.min(1, nA[0] * nB[0] + nA[1] * nB[1] + nA[2] * nB[2]));
+        dihedralDeg = Math.acos(cosD) * 180.0 / Math.PI;
+      }
+      const conv = convCache.get(eId);
+      isSmoothCand = (c9 === 1014 || (conv !== undefined && conv <= 23594) || dihedralDeg < 18.0);
+      if (isSil) {
+        layer = "silhouette";
+      } else {
+        layer = isSmoothCand ? "smooth" : "sharp";
+      }
+    }
 
     if (c7 === 3005 && len === 5) {
       const cx = toPxX(geo[off]), cy = toPxY(geo[off+1]);
@@ -1762,21 +2022,15 @@ for (const vt of viewTasks) {
       const p0x = cx + rx * cosR, p0y = cy + rx * sinR;
       const p1x = cx - rx * cosR, p1y = cy - rx * sinR;
       const rotDegSvg = f2(-rot * 180 / Math.PI);
-      svgPaths[layer].push(
-        `M${f2(p0x)} ${f2(H - p0y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p1x)} ${f2(H - p1y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p0x)} ${f2(H - p0y)} Z`
-      );
-      edgeCount++;
-      if (layer !== "hidden" || preview.hidden.length < maxPreviewHidden) {
-        const targetPl = layer === "hatching" ? preview.smooth : preview[layer];
-        const pts = [];
-        const steps = 32;
-        for (let s = 0; s <= steps; s++) {
-          const a = (s / steps) * Math.PI * 2;
-          const ca = Math.cos(a) * rx, sa = Math.sin(a) * ry;
-          pts.push([f2(cx + ca * cosR - sa * sinR), f2(cy + ca * sinR + sa * cosR)]);
-        }
-        targetPl.push(pts);
+      const pts = [];
+      const steps = 32;
+      for (let s = 0; s <= steps; s++) {
+        const a = (s / steps) * Math.PI * 2;
+        const ca = Math.cos(a) * rx, sa = Math.sin(a) * ry;
+        pts.push([f2(cx + ca * cosR - sa * sinR), f2(cy + ca * sinR + sa * cosR)]);
       }
+      const d = `M${f2(p0x)} ${f2(H - p0y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p1x)} ${f2(H - p1y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p0x)} ${f2(H - p0y)} Z`;
+      emitClassified(layer, isSmoothCand, pts, d);
     } else if (c7 === 3004 && len === 11) {
       const cx = toPxX(geo[off]), cy = toPxY(geo[off+1]);
       const rx = geo[off+2] * pxScale, ry = geo[off+3] * pxScale, rot = geo[off+4];
@@ -1787,12 +2041,9 @@ for (const vt of viewTasks) {
       if (vt.clipToVp && !inViewport(sx, sy, ex, ey)) continue;
       const rotDegSvg = f2(-rot * 180 / Math.PI);
       const swSvg = 1 - swYup;
-      svgPaths[layer].push(`M${f2(sx)} ${f2(H - sy)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} ${la} ${swSvg} ${f2(ex)} ${f2(H - ey)}`);
-      edgeCount++;
-      if (layer !== "hidden" || preview.hidden.length < maxPreviewHidden) {
-        const targetPl = layer === "hatching" ? preview.smooth : preview[layer];
-        targetPl.push(sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1));
-      }
+      const pts = sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1);
+      const d = `M${f2(sx)} ${f2(H - sy)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} ${la} ${swSvg} ${f2(ex)} ${f2(H - ey)}`;
+      emitClassified(layer, isSmoothCand, pts, d);
     } else if (c7 === 3009 && len >= 4) {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (let k = 0; k < len; k++) {
@@ -1814,12 +2065,7 @@ for (const vt of viewTasks) {
         sampleCubic(p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y, pl);
         k += 3;
       }
-      svgPaths[layer].push(d);
-      edgeCount++;
-      if (layer !== "hidden" || preview.hidden.length < maxPreviewHidden) {
-        const targetPl = layer === "hatching" ? preview.smooth : preview[layer];
-        if (pl.length >= 2) targetPl.push(pl);
-      }
+      emitClassified(layer, isSmoothCand, pl, d);
     } else if (len >= 2) {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (let k = 0; k < len; k++) {
@@ -1836,12 +2082,7 @@ for (const vt of viewTasks) {
         d += ` L${f2(x)} ${f2(H - y)}`;
         pl.push([f2(x), f2(y)]);
       }
-      svgPaths[layer].push(d);
-      edgeCount++;
-      if (layer !== "hidden" || preview.hidden.length < maxPreviewHidden) {
-        const targetPl = layer === "hatching" ? preview.smooth : preview[layer];
-        if (pl.length >= 2) targetPl.push(pl);
-      }
+      emitClassified(layer, isSmoothCand, pl, d);
     }
   }
 
@@ -1896,7 +2137,7 @@ lines.push(`<!-- PLASTILINE_NATIVE_HLR -->`);
 lines.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
 lines.push(`  <defs><clipPath id="vp_clip"><rect x="0" y="0" width="${W}" height="${H}"/></clipPath></defs>`);
 lines.push(`  <rect id="Canvas_Background" x="0" y="0" width="${W}" height="${H}" fill="#FFFFFF"/>`);
-lines.push(`  <g clip-path="url(#vp_clip)">`);
+lines.push(`  <g id="PLASTILINE_Drawing" clip-path="url(#vp_clip)">`);
 
 const emitGroup = (id, arr, stroke, width, dash) => {
   if (!arr.length || width <= 0) return;
@@ -1906,7 +2147,7 @@ const emitGroup = (id, arr, stroke, width, dash) => {
   lines.push(`    </g>`);
 };
 
-emitGroup("04_Hidden_Lines", svgPaths.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`);
+emitGroup("04_Hidden_Dashed", svgPaths.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`);
 emitGroup("05_Hatching", svgPaths.hatching, colHatch, Math.max(0.2, CONFIG.style.smoothStroke), null);
 emitGroup("03_Smooth_Tangent", svgPaths.smooth, colSmooth, CONFIG.style.smoothStroke, null);
 emitGroup("02_Sharp_Edges", svgPaths.sharp, colSharp, CONFIG.style.visibleStroke, null);
@@ -2136,6 +2377,29 @@ let edgeCount = 0;
 const camDist = Math.max(diag * 6.0, 2.0);
 const projMat = orthoCol(-S, S, S, -S, 0.001, camDist * 4.0);
 
+const faceNorm = new Map();
+try {
+  const ff = render.facetFaces(bodyIds, { curveChordTolerance: 0.002 });
+  const fIds = (ff && ff.faces && ff.faces.ids) || [];
+  const fNorms = (ff && ff.faces && ff.faces.normals) || [];
+  const fIdx = (ff && ff.faces && ff.faces.indices) || [];
+  const fGroups = (ff && ff.faces && ff.faces.groups) || [];
+  for (let fi = 0; fi < fIds.length; fi++) {
+    const start = fGroups[fi * 2];
+    const count = fGroups[fi * 2 + 1];
+    if (!count) continue;
+    let nx = 0, ny = 0, nz = 0;
+    const step = Math.max(1, Math.floor(count / 12));
+    for (let k = start; k < start + count; k += step) {
+      const vi = fIdx[k] * 3;
+      nx += fNorms[vi]; ny += fNorms[vi + 1]; nz += fNorms[vi + 2];
+    }
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-6) faceNorm.set(fIds[fi], [nx / len, ny / len, nz / len]);
+  }
+} catch (_e) {}
+
+const convCache = new Map();
 for (const vd of viewDefs) {
   const dir = norm3(vd.dir);
   const eye = [target[0] + dir[0]*camDist, target[1] + dir[1]*camDist, target[2] + dir[2]*camDist];
@@ -2151,15 +2415,55 @@ for (const vd of viewDefs) {
   });
   const geo = hlr.geo, meta = hlr.meta;
   const nRows = Math.floor(meta.length / 13);
+  const missing = [];
+  const seen = new Set();
+  for (let i = 0; i < nRows; i++) {
+    const o = i * 13;
+    if (meta[o + 8] !== 1007 && meta[o + 5] === 2006) {
+      const eId = meta[o + 2];
+      if (!convCache.has(eId) && !seen.has(eId)) { seen.add(eId); missing.push(eId); }
+    }
+  }
+  if (missing.length > 0) {
+    try {
+      const res = ev.edgesConvexities(missing);
+      const arr = (res && res.convexities) || [];
+      for (let i = 0; i < missing.length && i < arr.length; i++) convCache.set(missing[i], arr[i]);
+    } catch (_e) {}
+  }
   const toX = (nx) => vd.cx + nx * ndcToPx;
   const toY = (ny) => (H - vd.cy) + ny * ndcToPx; // Y-up for preview, SVG uses H - y
+  const vdx = dir[0], vdy = dir[1], vdz = dir[2];
 
   for (let i = 0; i < nRows; i++) {
     const o = i * 13;
+    const eId = meta[o+2], fA = meta[o+3], fB = meta[o+4];
     const c5 = meta[o+5], c7 = meta[o+7], c8 = meta[o+8], c9 = meta[o+9];
     const off = meta[o+11], len = meta[o+12];
     if (len <= 0) continue;
-    const layer = (c8 === 1007) ? "hidden" : (c5 === 2007) ? "silhouette" : (c9 === 1017) ? "smooth" : "sharp";
+    let layer;
+    if (c8 === 1007) {
+      layer = "hidden";
+    } else if (c5 === 2007) {
+      layer = "silhouette";
+    } else {
+      const nA = faceNorm.get(fA), nB = faceNorm.get(fB);
+      let isSil = (fA === 0 || fB === 0);
+      let dihedralDeg = 90.0;
+      if (nA && nB) {
+        const dA = nA[0]*vdx + nA[1]*vdy + nA[2]*vdz;
+        const dB = nB[0]*vdx + nB[1]*vdy + nB[2]*vdz;
+        if ((dA > 0.015 && dB < -0.015) || (dA < -0.015 && dB > 0.015)) isSil = true;
+        const cosD = Math.max(-1, Math.min(1, nA[0]*nB[0] + nA[1]*nB[1] + nA[2]*nB[2]));
+        dihedralDeg = Math.acos(cosD) * 180.0 / Math.PI;
+      }
+      if (isSil) {
+        layer = "silhouette";
+      } else {
+        const conv = convCache.get(eId);
+        layer = (c9 === 1014 || (conv !== undefined && conv <= 23594) || dihedralDeg < 18.0) ? "smooth" : "sharp";
+      }
+    }
 
     if (c7 === 3005 && len === 5) {
       const cx = toX(geo[off]), cy = toY(geo[off+1]);
