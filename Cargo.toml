@@ -1,0 +1,18 @@
+[package]
+name = "plastiline"
+version = "0.1.0"
+edition = "2021"
+description = "Plasticity 27.1 -> Affinity 4-Layer Vector Line Art Studio with Camera Sync"
+
+[dependencies]
+eframe = { version = "0.28", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.28"
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

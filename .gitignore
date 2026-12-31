@@ -1,0 +1,11 @@
+/target/
+/.libs/
+/.cargo/
+*.pdb
+*.log
+
+# Keep only the curated showcase screenshots for README.md
+/screenshots/*
+!/screenshots/ui-v20-fixed-params-1600.png
+!/screenshots/ui-v19-light-en-1600.png
+!/screenshots/ui-v19-compact-1600.png
