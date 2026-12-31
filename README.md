@@ -26,23 +26,25 @@
 
 1. **线稿存储 + 3D 相机视角绑定回溯**：每捕捉一张线条图存进左侧列表时，会同步保存当时 Plasticity 的 3D 相机参数。之后无论模型怎么修改或旋转，只要点击左侧已存的线稿，Plasticity 的 3D 视角就会直接回溯到当时的完全一致角度，方便在同一机位继续补图、叠加局部零件线稿。
 2. **多选批量管理 · 一起导出**：先在左侧列表连续收集好说明书所需的多个视角（轴测、正视、侧视、局部细节、四视图工程图幅等），再通过多选模式一键批量导出，无需一张张重复操作。
-3. **导出 Affinity 自动按层独立打组（v1.9.4 新特性）**：导出到 Affinity 的线条图会自动按 **外轮廓（`01_Silhouette`）**、**内部结构线（`02_Sharp_Edges`）**、**圆角切线（`03_Smooth_Tangent`）**、**隐藏虚线（`04_Hidden_Dashed`）** 分别独立打组。在 Affinity 中把线稿**整体缩放排版后，只需点选对应分组即可一键微调线宽、颜色或显隐**，无需再手动一根根挑线！
-4. **纯最外层轮廓精准识别（v1.9.4 新算法）**：采用 `0.002` 弦公差 3D 投影掩码 + `800px` 外部漫水填充 + 逐段单侧法向拆分算法，只把模型**最外圈的闭合边缘**放入外轮廓组，内部孔洞、槽口与遮挡线自动归入内部线与圆角线组，360° 完整闭合无断点、内部零渗漏。
+3. **导出 Affinity 三层嵌套独立打组（v1.9.6 新特性）**：
+   - **单视角导出**：自动按 **外轮廓（`01_Silhouette`）**、**内部结构线（`02_Sharp_Edges`）**、**圆角切线（`03_Smooth_Tangent`）**、**隐藏虚线（`04_Hidden_Dashed`）** 分别独立打组，缩放排版后一键微调各层线宽与颜色。
+   - **多视角导出（2–9 个标准视图）**：严格遵循 **整体总组（`PLASTILINE_MultiView`）→ 单视角独立组（`View_Front`、`View_Right` 等，含各自着色底图）→ 视角内 4 类线型分组** 的三层嵌套结构，既可整体缩放，又可单独拖动每个视角并微调内部线条！
+4. **纯最外轮廓 + 精确局部法向圆角判定（v1.9.5 / v1.9.6）**：采用 `0.002` 弦公差 3D 投影掩码 + `800px` 外部漫水填充 + 逐段单侧法向拆分算法，确保 360° 最外圈轮廓完整闭合无断点、内部零渗漏；并结合公共边重合顶点**精确局部曲面法线二面角**与 Parasolid `ev.facesBlends` 圆角面识别，清晰区分硬结构锐边与圆角/切缝过渡线。
 
 ---
 
 ## 界面与效果预览
 
-### 1. v1.9.4 新特性：Affinity 独立分层打组（外轮廓 / 内部线 / 圆角线）
-一键导出到 Affinity 后，各组线条完全分离、组内单条曲线可编辑，整体缩放说明书配图后可分别微调外轮廓粗细、内部结构线与圆角切线：
+### 1. v1.9.6 新特性：Affinity 三层嵌套打组 & 精确圆角/最外轮廓分离
+一键导出到 Affinity 后，单视角按线型独立打组，多视角自动形成「**总组 → 单视角独立组 → 线型组**」三层嵌套结构，方便整体缩放与单视角微调：
 
 | Affinity 导出分组拆解实拍（左：合成效果 / 右上：纯最外轮廓组 / 右中：圆角切线组 / 右下：内部结构线组） |
 | :---: |
 | ![Affinity 独立打组拆解效果](screenshots/affinity-layer-groups.jpg) |
 
-| 最外层轮廓分色校验（红=最外圈轮廓 / 深灰=内部结构线 / 浅蓝=圆角切线） |
-| :---: |
-| ![最外层轮廓分色校验](screenshots/outer-sil-v25-1600.png) |
+| 四视角精确圆角与最外轮廓分色校验（红=最外轮廓 / 黑=结构锐边 / 蓝=圆角与对称切缝） | 9 视角三层嵌套分组导出效果 |
+| :---: | :---: |
+| ![四视角圆角分色校验](screenshots/fillet-v195-closeup-1600.png) | ![9视角三层嵌套导出](screenshots/nested-v196-9view-1600.png) |
 
 ### 2. 主界面：深色中文 & 浅色纯英文双主题
 支持一键切换**深色 / 浅色整体主题**与**纯中文 / 纯英文界面**，内置原生 Windows 11 DWM 圆角与全板块自由缩放：
@@ -114,7 +116,7 @@
 ## 下载与源码编译
 
 ### 直接下载（推荐）
-前往 [Releases 页面](https://github.com/qilahuke001/plastiline/releases) 下载最新 `plastiline-v1.9.4-win64.exe`，双击即可运行（无需安装 Rust）。
+前往 [Releases 页面](https://github.com/qilahuke001/plastiline/releases) 下载最新 `plastiline-v1.9.6-win64.exe`，双击即可运行（无需安装 Rust）。
 
 ### 从源码编译
 ```powershell
@@ -143,8 +145,10 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
 
 1. **Line-Art Gallery with Saved 3D Camera States**: Every captured line-art snapshot is saved to the left gallery **alongside its exact Plasticity 3D camera transform**. Whenever you need to revisit a previous angle to add new parts or update linework, simply click the saved card in the gallery and Plasticity's 3D viewport immediately syncs back to that exact camera view.
 2. **Collect First, Batch Export Together**: Capture multiple angles into the gallery, then use Multi-Select to batch-export all selected views at once.
-3. **Separate Affinity Layer Groups for Easy Post-Scale Fine-Tuning (New in v1.9.4)**: Exported line art is automatically organized into **separate named groups inside Affinity** — **Outer Silhouette (`01_Silhouette`)**, **Internal Structural Lines (`02_Sharp_Edges`)**, **Smooth / Fillet Tangent Lines (`03_Smooth_Tangent`)**, and **Hidden Dashed Lines (`04_Hidden_Dashed`)**. After scaling or arranging the illustration in Affinity, you can select any group in one click to adjust its stroke weight, color, or visibility independently.
-4. **Pure Outermost-Only Silhouette Detection (New in v1.9.4)**: Powered by a `0.002`-chord 3D projected occupancy mask, `800px` exterior flood-fill, and per-segment normal-side splitting, `01_Silhouette` isolates **only the true 360° outermost model perimeter**—keeping interior holes, slots, and internal overlapping edges strictly inside the internal/fillet groups.
+3. **3-Level Nested Affinity Layer Grouping for Multi-View & Post-Scale Fine-Tuning (New in v1.9.6)**:
+   - **Single View**: Automatically groups **Outer Silhouette (`01_Silhouette`)**, **Internal Structural Lines (`02_Sharp_Edges`)**, **Smooth / Fillet Tangent Lines (`03_Smooth_Tangent`)**, and **Hidden Dashed Lines (`04_Hidden_Dashed`)** independently so you can restyle stroke weights in one click after scaling.
+   - **Multi-View (2–9 Standard Views)**: Builds an exact 3-level nested hierarchy — **Overall Group (`PLASTILINE_MultiView`) → Per-View Group (`View_Front`, `View_Right`, …, each containing its own `00_Shaded_Background`) → Per-Layer Line Groups** — so you can scale everything together, reposition any single view independently, and fine-tune each line layer inside it.
+4. **Pure Outermost Silhouette & Exact Local-Normal Fillet Detection (v1.9.5 / v1.9.6)**: Combines a `0.002`-chord 3D projected mask, `800px` exterior flood-fill, and per-segment normal-side splitting to isolate only the true 360° outermost perimeter, while shared-edge co-located vertex local dihedral angles + Parasolid `ev.facesBlends` accurately separate crisp structural creases from subtle fillet/tangent seams.
 
 ---
 
@@ -184,7 +188,7 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
 
 ## Download & Build
 
-Download the pre-built Windows executable (`plastiline-v1.9.4-win64.exe`) from the [Releases](https://github.com/qilahuke001/plastiline/releases) page, or build from source:
+Download the pre-built Windows executable (`plastiline-v1.9.6-win64.exe`) from the [Releases](https://github.com/qilahuke001/plastiline/releases) page, or build from source:
 
 ```powershell
 git clone https://github.com/qilahuke001/plastiline.git

@@ -17,12 +17,14 @@
 - **Live Visual Verification**: 3 × `1600px` PNG screenshots inspected (`Dark+ZH 1160×740`, `Light+EN 1160×740`, `Compact 860×660`), confirming zero overlap, pure localization, and sub-pixel shaded background + HLR alignment.
 - **User Config Safety**: No Plasticity scene files modified (`preview: true` read-only queries) and no global user preferences touched.
 
-## 3. Deliverable Inventory & SHA-256 (v1.9.4)
-- **Tightened `0.002` Chord Mask + 2-Segment Dip Bridging**: Tightened `render.facetFaces` chord tolerance from `0.015` → `0.002` so curved arches align sub-pixel with analytical HLR curves, plus `d1=1.8 / d2=3.4` normal probing and 1–2 segment dip bridging (`sil=80`, `sharp=1928`, `smooth=958`, `1778ms`). Confirmed 100% continuous 360° outermost silhouette with zero gaps and zero interior leakage.
+## 3. Deliverable Inventory & SHA-256 (v1.9.6)
+- **3-Level Nested Multi-View Grouping (SVG + Affinity MCP)**: When 2+ standard views are selected (e.g. `正视` + `右视` or 9 views), exported data now builds an exact 3-level hierarchy: `PLASTILINE_MultiView` (Overall Group) → `View_Front` / `View_Right` / ... (Per-View Group, including each view's own `00_Shaded_Background`) → `01_Silhouette` / `02_Sharp_Edges` / `03_Smooth_Tangent` / `04_Hidden_Dashed` / `05_Hatching`. Verified 37 nested `<g id="...">` groups in 9-view SVG (`1,609,117 B`) and `sub_views = 9` in `LineArtSnapshot` for Affinity MCP direct push.
 
 | File | Bytes | SHA-256 (8-char) |
 | :--- | ---: | :--- |
-| `target/release/plastiline.exe` | `6,072,320` | `d6a80968` |
-| `src/plasticity_mcp.rs` | `127,589` | `8c6699f7` |
-| `screenshots/outer-sil-v25-1600.png` | `106,529` | `bddf51fb` |
-| `screenshots/ui-v25-perfect-outer-1600.png` | `476,102` | `aa2d7793` |
+| `target/release/plastiline.exe` | `6,105,600` | `daf6e0d8` |
+| `Downloads/Programs/plastiline.exe` | `6,105,600` | `daf6e0d8` |
+| `src/plasticity_mcp.rs` | `133,004` | `15c64874` |
+| `src/lineart.rs` | `58,225` | `f33e187a` |
+| `screenshots/nested-v196-9view-1600.png` | `108,747` | `(generated)` |
+| `screenshots/fillet-v195-closeup-1600.png` | `95,241` | `85135139` |

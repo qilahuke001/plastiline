@@ -1,6 +1,6 @@
 use crate::lineart::{
     process_raw_view, CameraState, HiddenLineOptions, LineArtSnapshot, LineLayers, Pt2,
-    RawExtractionResult, ShadedOverlay,
+    RawExtractionResult, ShadedOverlay, SubViewLayers,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -640,6 +640,7 @@ return {
             selection_mode,
             raw_native_svg: Some(raw_svg),
             shaded_overlays: Vec::new(),
+            sub_views: Vec::new(),
             layers,
         })
     }
@@ -906,6 +907,7 @@ return {
             selection_mode: raw.meta.selection_mode,
             raw_native_svg: None,
             shaded_overlays: Vec::new(),
+            sub_views: Vec::new(),
             layers,
         })
     }
@@ -1033,8 +1035,7 @@ return {
         let mut shaded_overlays: Vec<ShadedOverlay> = Vec::new();
         if !images.is_empty() {
             if let Some(boxes) = val.get("shadedBoxes").and_then(|v| v.as_array()) {
-                let mut bg_svg = String::from("    <g id=\"00_Shaded_Background\">\n");
-                for (b64, bval) in images.iter().zip(boxes.iter()) {
+                for (slot_idx, (b64, bval)) in images.iter().zip(boxes.iter()).enumerate() {
                     if let Some(arr) = bval.as_array() {
                         if arr.len() >= 4 {
                             let x0 = arr[0].as_f64().unwrap_or(0.0);
@@ -1048,21 +1049,15 @@ return {
                                     bounds: [x0, x1, y0, y1],
                                 });
                                 let svg_y = svg_h - y1;
-                                bg_svg.push_str(&format!(
-                                    "      <image href=\"data:image/png;base64,{}\" x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" preserveAspectRatio=\"none\"/>\n",
+                                let bg_group = format!(
+                                    "<g id=\"00_Shaded_Background\">\n        <image href=\"data:image/png;base64,{}\" x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" preserveAspectRatio=\"none\"/>\n      </g>",
                                     aligned_b64, x0, svg_y, x1 - x0, y1 - y0
-                                ));
+                                );
+                                let slot_marker = format!("<!-- SHADED_SLOT_{} -->", slot_idx);
+                                svg = svg.replacen(&slot_marker, &bg_group, 1);
                             }
                         }
                     }
-                }
-                bg_svg.push_str("    </g>\n");
-                if !shaded_overlays.is_empty() {
-                    svg = svg.replacen(
-                        "<g id=\"PLASTILINE_Drawing\" clip-path=\"url(#vp_clip)\">\n",
-                        &format!("<g id=\"PLASTILINE_Drawing\" clip-path=\"url(#vp_clip)\">\n{}", bg_svg),
-                        1,
-                    );
                 }
             }
         }
@@ -1080,8 +1075,8 @@ return {
             val.pointer("/meta/bboxMm/2").and_then(|v| v.as_f64()).unwrap_or(0.0),
         ];
 
-        let parse_pls = |ptr: &str| -> Vec<Vec<Pt2>> {
-            val.pointer(ptr)
+        let parse_pls_val = |v_opt: Option<&Value>| -> Vec<Vec<Pt2>> {
+            v_opt
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
@@ -1102,11 +1097,33 @@ return {
         };
 
         let layers = LineLayers {
-            silhouette: parse_pls("/preview/silhouette"),
-            sharp: parse_pls("/preview/sharp"),
-            smooth: parse_pls("/preview/smooth"),
-            hidden: parse_pls("/preview/hidden"),
+            silhouette: parse_pls_val(val.pointer("/preview/silhouette")),
+            sharp: parse_pls_val(val.pointer("/preview/sharp")),
+            smooth: parse_pls_val(val.pointer("/preview/smooth")),
+            hidden: parse_pls_val(val.pointer("/preview/hidden")),
         };
+
+        let sub_views: Vec<SubViewLayers> = val
+            .get("subViews")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|sv| {
+                        let name = sv.get("name")?.as_str()?.to_string();
+                        let lyr = sv.get("layers")?;
+                        Some(SubViewLayers {
+                            name,
+                            layers: LineLayers {
+                                silhouette: parse_pls_val(lyr.get("silhouette")),
+                                sharp: parse_pls_val(lyr.get("sharp")),
+                                smooth: parse_pls_val(lyr.get("smooth")),
+                                hidden: parse_pls_val(lyr.get("hidden")),
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let dur = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1129,6 +1146,7 @@ return {
             selection_mode,
             raw_native_svg: Some(svg),
             shaded_overlays,
+            sub_views,
             layers,
         })
     }
@@ -1272,6 +1290,7 @@ return {
             selection_mode,
             raw_native_svg: Some(svg),
             shaded_overlays: Vec::new(),
+            sub_views: Vec::new(),
             layers,
         })
     }
@@ -1581,6 +1600,7 @@ if (isCurrent) {
   const S = Math.max(halfW, halfH);
   const camDist = Math.max(diag * 6.0, halfH * 10.0, 2.0);
   viewTasks.push({
+    groupId: "View_Current",
     dir, up, target, S, camDist,
     cx: W * 0.5, cy: H * 0.5,
     pxScale: (H * 0.5) * (S / halfH),
@@ -1589,15 +1609,15 @@ if (isCurrent) {
 } else {
   const d3 = 1 / Math.sqrt(3);
   const gridMeta = {
-    top_left:     { r: 0, c: 0, dir: [-d3, -d3,  d3], up: [0, 0, 1] },
-    top:          { r: 0, c: 1, dir: [  0,   0,   1], up: [0, 1, 0] },
-    top_right:    { r: 0, c: 2, dir: [ d3, -d3,  d3], up: [0, 0, 1] },
-    left:         { r: 1, c: 0, dir: [ -1,   0,   0], up: [0, 0, 1] },
-    front:        { r: 1, c: 1, dir: [  0,  -1,   0], up: [0, 0, 1] },
-    right:        { r: 1, c: 2, dir: [  1,   0,   0], up: [0, 0, 1] },
-    bottom_left:  { r: 2, c: 0, dir: [-d3, -d3, -d3], up: [0, 0, 1] },
-    bottom:       { r: 2, c: 1, dir: [  0,   0,  -1], up: [0,-1, 0] },
-    bottom_right: { r: 2, c: 2, dir: [ d3, -d3, -d3], up: [0, 0, 1] },
+    top_left:     { id: "View_TopLeft",     r: 0, c: 0, dir: [-d3, -d3,  d3], up: [0, 0, 1] },
+    top:          { id: "View_Top",         r: 0, c: 1, dir: [  0,   0,   1], up: [0, 1, 0] },
+    top_right:    { id: "View_TopRight",    r: 0, c: 2, dir: [ d3, -d3,  d3], up: [0, 0, 1] },
+    left:         { id: "View_Left",        r: 1, c: 0, dir: [ -1,   0,   0], up: [0, 0, 1] },
+    front:        { id: "View_Front",       r: 1, c: 1, dir: [  0,  -1,   0], up: [0, 0, 1] },
+    right:        { id: "View_Right",       r: 1, c: 2, dir: [  1,   0,   0], up: [0, 0, 1] },
+    bottom_left:  { id: "View_BottomLeft",  r: 2, c: 0, dir: [-d3, -d3, -d3], up: [0, 0, 1] },
+    bottom:       { id: "View_Bottom",      r: 2, c: 1, dir: [  0,   0,  -1], up: [0,-1, 0] },
+    bottom_right: { id: "View_BottomRight", r: 2, c: 2, dir: [ d3, -d3, -d3], up: [0, 0, 1] },
   };
   const chosen = selectedViews.filter(k => gridMeta[k]);
   let minR = 2, maxR = 0, minC = 2, maxC = 0;
@@ -1622,6 +1642,7 @@ if (isCurrent) {
     // In Y-up preview space, row 0 is at the TOP (large Y), row 2 is at the BOTTOM (small Y)
     const cy = H - (padY + (m.r - minR + 0.5) * cellH);
     viewTasks.push({
+      groupId: m.id,
       dir: norm3(m.dir),
       up: m.up,
       target,
@@ -1716,8 +1737,11 @@ let edgeCount = 0;
 const maxPreviewHidden = 12000;
 const shadedBoxes = [];
 
-// Precompute per-face average normals + keep mesh triangles for 2D outermost-exterior silhouette mask
+// Precompute per-face average normals, EXACT local edge dihedral angles (via co-located
+// vertices on shared edges), Parasolid blend/fillet faces, and mesh triangles for 2D exterior mask.
 const faceNorm = new Map();
+const pairLocalDeg = new Map();
+const blendFaces = new Set();
 let meshPos = null;
 let meshIdx = null;
 try {
@@ -1728,20 +1752,91 @@ try {
   const fGroups = (ff && ff.faces && ff.faces.groups) || [];
   meshPos = (ff && ff.faces && ff.faces.positions) || null;
   meshIdx = fIdx.length ? fIdx : null;
+
+  // 1) Detect true CAD fillet/blend faces via Parasolid ev.facesBlends & ev.geometryClasses
+  if (fIds.length > 0) {
+    try {
+      const fb = ev.facesBlends(fIds);
+      const pst = (fb && fb.primarySizeTypes) || [];
+      for (let i = 0; i < fIds.length && i < pst.length; i++) {
+        if (pst[i] !== 0) blendFaces.add(fIds[i]);
+      }
+    } catch (_e) {}
+    try {
+      const gc = ev.geometryClasses(fIds);
+      const cls = (gc && gc.classes) || [];
+      for (let i = 0; i < fIds.length && i < cls.length; i++) {
+        if (cls[i] === 4008) blendFaces.add(fIds[i]);
+      }
+    } catch (_e) {}
+  }
+
+  // 2) Build per-face average normals AND spatial vertex map for exact local dihedral angles
+  const vMap = new Map();
+  const Q = 20000; // 0.05mm spatial quantization
   for (let fi = 0; fi < fIds.length; fi++) {
+    const fid = fIds[fi];
     const start = fGroups[fi * 2];
     const count = fGroups[fi * 2 + 1];
     if (!count) continue;
     let nx = 0, ny = 0, nz = 0;
-    const step = Math.max(1, Math.floor(count / 12));
-    for (let k = start; k < start + count; k += step) {
-      const vi = fIdx[k] * 3;
-      nx += fNorms[vi]; ny += fNorms[vi + 1]; nz += fNorms[vi + 2];
+    const visitedV = new Set();
+    for (let k = start; k < start + count; k++) {
+      const vi = fIdx[k];
+      if (visitedV.has(vi)) continue;
+      visitedV.add(vi);
+      const o = vi * 3;
+      const vnx = fNorms[o], vny = fNorms[o + 1], vnz = fNorms[o + 2];
+      nx += vnx; ny += vny; nz += vnz;
+      if (meshPos) {
+        const key = `${Math.round(meshPos[o] * Q)},${Math.round(meshPos[o + 1] * Q)},${Math.round(meshPos[o + 2] * Q)}`;
+        let list = vMap.get(key);
+        if (!list) { list = []; vMap.set(key, list); }
+        list.push(fid, vnx, vny, vnz);
+      }
     }
     const len = Math.hypot(nx, ny, nz);
-    if (len > 1e-6) faceNorm.set(fIds[fi], [nx / len, ny / len, nz / len]);
+    if (len > 1e-6) faceNorm.set(fid, [nx / len, ny / len, nz / len]);
+  }
+
+  // 3) Accumulate exact local surface-normal dihedral angle at shared vertices of every adjacent face pair
+  const pairSum = new Map();
+  const pairCnt = new Map();
+  for (const list of vMap.values()) {
+    const n = list.length;
+    if (n < 8) continue;
+    for (let i = 0; i < n; i += 4) {
+      const f1 = list[i], n1x = list[i + 1], n1y = list[i + 2], n1z = list[i + 3];
+      for (let j = i + 4; j < n; j += 4) {
+        const f2 = list[j];
+        if (f1 === f2) continue;
+        const dot = Math.max(-1, Math.min(1, n1x * list[j + 1] + n1y * list[j + 2] + n1z * list[j + 3]));
+        const deg = Math.acos(dot) * 180.0 / Math.PI;
+        const pk = f1 < f2 ? (f1 * 4294967296 + f2) : (f2 * 4294967296 + f1);
+        pairSum.set(pk, (pairSum.get(pk) || 0) + deg);
+        pairCnt.set(pk, (pairCnt.get(pk) || 0) + 1);
+      }
+    }
+  }
+  for (const [pk, sum] of pairSum.entries()) {
+    pairLocalDeg.set(pk, sum / pairCnt.get(pk));
   }
 } catch (_e) {}
+
+function getLocalDihedralDeg(fA, fB) {
+  if (fA > 0 && fB > 0 && fA !== fB) {
+    const pk = fA < fB ? (fA * 4294967296 + fB) : (fB * 4294967296 + fA);
+    const local = pairLocalDeg.get(pk);
+    if (local !== undefined) return local;
+  }
+  const nA = faceNorm.get(fA);
+  const nB = faceNorm.get(fB);
+  if (nA && nB) {
+    const cosD = Math.max(-1, Math.min(1, nA[0] * nB[0] + nA[1] * nB[1] + nA[2] * nB[2]));
+    return Math.acos(cosD) * 180.0 / Math.PI;
+  }
+  return 90.0;
+}
 
 // Build a 2D flood-filled EXTERIOR background mask from the projected 3D triangles.
 // Pixels outside the outermost silhouette have ext===1; interior holes & internal overlapping parts have ext===0.
@@ -1881,7 +1976,10 @@ function ensureConvexities(meta, nRows) {
   }
 }
 
+const viewResults = [];
 for (const vt of viewTasks) {
+  const vSvgPaths = { silhouette: [], sharp: [], smooth: [], hatching: [], hidden: [] };
+  const vPreview = { silhouette: [], sharp: [], smooth: [], hidden: [] };
   const prevSilLen = preview.silhouette.length;
   const prevSharpLen = preview.sharp.length;
   const prevSmoothLen = preview.smooth.length;
@@ -1902,18 +2000,20 @@ for (const vt of viewTasks) {
   const vdx = vt.dir[0], vdy = vt.dir[1], vdz = vt.dir[2];
   const extMask = buildExteriorMask(viewMat, 1.0 / vt.S, vt.cx, vt.cy, pxScale);
 
-  // Emit a curve with per-segment outermost-exterior splitting:
-  // - Pure exterior curves keep their exact original SVG path in "silhouette"
-  // - Pure interior curves keep their exact original SVG path in "sharp"/"smooth"
-  // - Mixed curves (e.g., an arch that starts on the outer rim and curves inside) are split
-  //   cleanly at the exact exterior/interior transition so the outer silhouette NEVER breaks!
+  // Emit a curve with per-segment outermost-exterior splitting into BOTH combined preview
+  // AND per-view SVG / subView buckets so multi-view exports group each view cleanly!
   const emitClassified = (rawLayer, isSmoothCand, pts, origSvgD) => {
     const pushOne = (lyr, dStr, plPts) => {
       svgPaths[lyr].push(dStr);
+      vSvgPaths[lyr].push(dStr);
       edgeCount++;
       if (lyr !== "hidden" || preview.hidden.length < maxPreviewHidden) {
         const targetPl = lyr === "hatching" ? preview.smooth : preview[lyr];
-        if (plPts && plPts.length >= 2) targetPl.push(plPts);
+        const vTargetPl = lyr === "hatching" ? vPreview.smooth : vPreview[lyr];
+        if (plPts && plPts.length >= 2) {
+          targetPl.push(plPts);
+          vTargetPl.push(plPts);
+        }
       }
     };
     if (!extMask || rawLayer === "hidden" || rawLayer === "hatching" || !pts || pts.length < 2) {
@@ -1995,18 +2095,26 @@ for (const vt of viewTasks) {
       const nA = faceNorm.get(fA);
       const nB = faceNorm.get(fB);
       let isSil = (fA === 0 || fB === 0);
-      let dihedralDeg = 90.0;
       if (nA && nB) {
         const dA = nA[0] * vdx + nA[1] * vdy + nA[2] * vdz;
         const dB = nB[0] * vdx + nB[1] * vdy + nB[2] * vdz;
         if ((dA > 0.015 && dB < -0.015) || (dA < -0.015 && dB > 0.015)) {
           isSil = true;
         }
-        const cosD = Math.max(-1, Math.min(1, nA[0] * nB[0] + nA[1] * nB[1] + nA[2] * nB[2]));
-        dihedralDeg = Math.acos(cosD) * 180.0 / Math.PI;
       }
+      const localDeg = getLocalDihedralDeg(fA, fB);
+      const isBlend = blendFaces.has(fA) || blendFaces.has(fB);
       const conv = convCache.get(eId);
-      isSmoothCand = (c9 === 1014 || (conv !== undefined && conv <= 23594) || dihedralDeg < 18.0);
+      // Enhanced CAD fillet / smooth tangent classification:
+      // 1) Parasolid smooth flag (c9===1014) or smooth convexity (<=23594)
+      // 2) Exact local surface-normal dihedral angle at the shared edge < 28 deg
+      // 3) Adjacent Parasolid blend/fillet face meeting at < 45 deg (excludes 90 deg end-caps)
+      isSmoothCand = (
+        c9 === 1014 ||
+        (conv !== undefined && conv <= 23594) ||
+        localDeg < 28.0 ||
+        (isBlend && localDeg < 45.0)
+      );
       if (isSil) {
         layer = "silhouette";
       } else {
@@ -2120,9 +2228,16 @@ for (const vt of viewTasks) {
           mask: { edges: false, curves: false }
         });
         shadedBoxes.push([f2(vMinX), f2(vMaxX), f2(vMinY), f2(vMaxY)]);
+        vt._shadedSlot = shadedBoxes.length - 1;
       } catch (_e) {}
     }
   }
+  viewResults.push({
+    groupId: vt.groupId || "View_Current",
+    svgPaths: vSvgPaths,
+    preview: vPreview,
+    shadedSlot: vt._shadedSlot !== undefined ? vt._shadedSlot : -1,
+  });
 }
 
 const useCol = CONFIG.style.useColors;
@@ -2137,23 +2252,38 @@ lines.push(`<!-- PLASTILINE_NATIVE_HLR -->`);
 lines.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
 lines.push(`  <defs><clipPath id="vp_clip"><rect x="0" y="0" width="${W}" height="${H}"/></clipPath></defs>`);
 lines.push(`  <rect id="Canvas_Background" x="0" y="0" width="${W}" height="${H}" fill="#FFFFFF"/>`);
-lines.push(`  <g id="PLASTILINE_Drawing" clip-path="url(#vp_clip)">`);
 
-const emitGroup = (id, arr, stroke, width, dash) => {
+const emitGroup = (indent, id, arr, stroke, width, dash) => {
   if (!arr.length || width <= 0) return;
   const dashAttr = dash ? ` stroke-dasharray="${dash}"` : "";
-  lines.push(`    <g id="${id}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}>`);
-  for (const d of arr) lines.push(`      <path d="${d}"/>`);
-  lines.push(`    </g>`);
+  lines.push(`${indent}<g id="${id}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}>`);
+  for (const d of arr) lines.push(`${indent}  <path d="${d}"/>`);
+  lines.push(`${indent}</g>`);
 };
 
-emitGroup("04_Hidden_Dashed", svgPaths.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`);
-emitGroup("05_Hatching", svgPaths.hatching, colHatch, Math.max(0.2, CONFIG.style.smoothStroke), null);
-emitGroup("03_Smooth_Tangent", svgPaths.smooth, colSmooth, CONFIG.style.smoothStroke, null);
-emitGroup("02_Sharp_Edges", svgPaths.sharp, colSharp, CONFIG.style.visibleStroke, null);
-emitGroup("01_Silhouette", svgPaths.silhouette, colSil, CONFIG.style.silhouetteStroke, null);
+const emitViewLayers = (indent, sp, shadedSlot) => {
+  if (shadedSlot >= 0) lines.push(`${indent}<!-- SHADED_SLOT_${shadedSlot} -->`);
+  emitGroup(indent, "04_Hidden_Dashed", sp.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`);
+  emitGroup(indent, "05_Hatching", sp.hatching, colHatch, Math.max(0.2, CONFIG.style.smoothStroke), null);
+  emitGroup(indent, "03_Smooth_Tangent", sp.smooth, colSmooth, CONFIG.style.smoothStroke, null);
+  emitGroup(indent, "02_Sharp_Edges", sp.sharp, colSharp, CONFIG.style.visibleStroke, null);
+  emitGroup(indent, "01_Silhouette", sp.silhouette, colSil, CONFIG.style.silhouetteStroke, null);
+};
 
-lines.push(`  </g>`);
+if (viewResults.length > 1) {
+  // Multi-view hierarchy: Overall Group -> Per-View Group (e.g. View_Front, View_Right) -> Per-Layer Groups
+  lines.push(`  <g id="PLASTILINE_MultiView" clip-path="url(#vp_clip)">`);
+  for (const vr of viewResults) {
+    lines.push(`    <g id="${vr.groupId}">`);
+    emitViewLayers("      ", vr.svgPaths, vr.shadedSlot);
+    lines.push(`    </g>`);
+  }
+  lines.push(`  </g>`);
+} else if (viewResults.length === 1) {
+  lines.push(`  <g id="PLASTILINE_Drawing" clip-path="url(#vp_clip)">`);
+  emitViewLayers("    ", viewResults[0].svgPaths, viewResults[0].shadedSlot);
+  lines.push(`  </g>`);
+}
 lines.push(`</svg>`);
 
 return {
@@ -2171,6 +2301,9 @@ return {
   svg: lines.join("\n"),
   shadedBoxes,
   preview,
+  subViews: viewResults.length > 1
+    ? viewResults.map(vr => ({ name: vr.groupId, layers: vr.preview }))
+    : [],
 };
 "##;
 

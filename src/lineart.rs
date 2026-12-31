@@ -154,6 +154,12 @@ pub struct ShadedOverlay {
     pub bounds: [f64; 4],
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubViewLayers {
+    pub name: String,
+    pub layers: LineLayers,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineArtSnapshot {
     pub id: String,
@@ -170,6 +176,8 @@ pub struct LineArtSnapshot {
     pub raw_native_svg: Option<String>,
     #[serde(default)]
     pub shaded_overlays: Vec<ShadedOverlay>,
+    #[serde(default)]
+    pub sub_views: Vec<SubViewLayers>,
     pub layers: LineLayers,
 }
 
@@ -750,39 +758,65 @@ pub fn build_affinity_js(
     doc_uuid: Option<&str>,
 ) -> String {
     let margin = (target_w.min(target_h) * 0.085).max(60.0);
-    let mapped = map_to_canvas(&snap.layers, target_w, target_h, margin);
     let empty: Vec<Vec<Pt2>> = Vec::new();
-    let payload = serde_json::json!({
-        "hidden": {
-            "name": "04_Hidden_Dashed",
-            "rgba": [156, 163, 175, 255],
-            "weight": 1.15 * weight_scale,
-            "dash": [6, 5],
-            "polylines": if vis.hidden { &mapped.hidden } else { &empty }
-        },
-        "smooth": {
-            "name": "03_Smooth_Tangent",
-            "rgba": [107, 114, 128, 255],
-            "weight": 1.0 * weight_scale,
-            "dash": serde_json::Value::Null,
-            "polylines": if vis.smooth { &mapped.smooth } else { &empty }
-        },
-        "sharp": {
-            "name": "02_Sharp_Edges",
-            "rgba": [24, 24, 27, 255],
-            "weight": 1.8 * weight_scale,
-            "dash": serde_json::Value::Null,
-            "polylines": if vis.sharp { &mapped.sharp } else { &empty }
-        },
-        "silhouette": {
-            "name": "01_Silhouette",
-            "rgba": [9, 9, 11, 255],
-            "weight": 3.0 * weight_scale,
-            "dash": serde_json::Value::Null,
-            "polylines": if vis.silhouette { &mapped.silhouette } else { &empty }
-        }
-    });
 
+    // Build list of sub-views (1 for single view, N for multi-view) mapped with unified snapshot bounds
+    let view_entries: Vec<serde_json::Value> = if snap.sub_views.len() > 1 {
+        let (bx0, bx1, by0, by1) = snap.layers.bounds().unwrap_or((0.0, 1.0, 0.0, 1.0));
+        let span_x = (bx1 - bx0).max(1e-6);
+        let span_y = (by1 - by0).max(1e-6);
+        let avail_w = (target_w - 2.0 * margin).max(1.0);
+        let avail_h = (target_h - 2.0 * margin).max(1.0);
+        let scale = (avail_w / span_x).min(avail_h / span_y) * 0.92;
+        let mx = (bx0 + bx1) * 0.5;
+        let my = (by0 + by1) * 0.5;
+        let cx = target_w * 0.5;
+        let cy = target_h * 0.5;
+        let map_pls = |g: &[Vec<Pt2>], enabled: bool| -> Vec<Vec<Pt2>> {
+            if !enabled {
+                return Vec::new();
+            }
+            g.iter()
+                .map(|pl| {
+                    pl.iter()
+                        .map(|p| {
+                            [
+                                ((cx + (p[0] - mx) * scale) * 100.0).round() / 100.0,
+                                ((cy - (p[1] - my) * scale) * 100.0).round() / 100.0,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        snap.sub_views
+            .iter()
+            .map(|sv| {
+                serde_json::json!({
+                    "viewName": sv.name,
+                    "layers": {
+                        "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "polylines": map_pls(&sv.layers.hidden, vis.hidden) },
+                        "smooth": { "name": "03_Smooth_Tangent", "rgba": [107, 114, 128, 255], "weight": 1.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_pls(&sv.layers.smooth, vis.smooth) },
+                        "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_pls(&sv.layers.sharp, vis.sharp) },
+                        "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_pls(&sv.layers.silhouette, vis.silhouette) }
+                    }
+                })
+            })
+            .collect()
+    } else {
+        let mapped = map_to_canvas(&snap.layers, target_w, target_h, margin);
+        vec![serde_json::json!({
+            "viewName": "",
+            "layers": {
+                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "polylines": if vis.hidden { &mapped.hidden } else { &empty } },
+                "smooth": { "name": "03_Smooth_Tangent", "rgba": [107, 114, 128, 255], "weight": 1.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": if vis.smooth { &mapped.smooth } else { &empty } },
+                "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "polylines": if vis.sharp { &mapped.sharp } else { &empty } },
+                "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": if vis.silhouette { &mapped.silhouette } else { &empty } }
+            }
+        })]
+    };
+
+    let views_payload = serde_json::Value::Array(view_entries);
     let group_label = format!("Plasticity_{}", snap.name.replace('"', "").replace('\'', ""));
     let doc_lookup = match doc_uuid {
         Some(u) => format!("Document.all.find(d => d.sessionUuid === '{}') || Document.current", u),
@@ -800,7 +834,7 @@ const {{ LineStyle, LineStyleDescriptor, LineCap, LineJoin, LineType, StrokeAlig
 
 const CANVAS_W = {target_w};
 const CANVAS_H = {target_h};
-const LAYERS = {payload};
+const VIEWS = {views_payload};
 
 let doc = {doc_lookup};
 if (!doc) {{
@@ -835,8 +869,6 @@ function addLayerGroup(spec, dpiScale) {{
     strokeAlignment: StrokeAlignment.Centre
   }});
 
-  // Keep curves individually editable inside a dedicated Affinity Group per layer
-  // (chunk into sub-curves if a layer exceeds 350 paths so Affinity stays responsive)
   const chunkSize = spec.polylines.length > 350 ? Math.ceil(spec.polylines.length / 60) : 1;
   const builder = AddChildNodesCommandBuilder.create();
   let nodeCount = 0;
@@ -871,18 +903,38 @@ function addLayerGroup(spec, dpiScale) {{
 }}
 
 const dpiScale = Math.max(1.0, (doc.widthPixels || CANVAS_W) / 1200);
-const created = [];
-for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
-  const g = addLayerGroup(LAYERS[key], dpiScale);
-  if (g) created.push(g);
+const topLevelNodes = [];
+for (const vw of VIEWS) {{
+  const layerGroups = [];
+  for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
+    const g = addLayerGroup(vw.layers[key], dpiScale);
+    if (g) layerGroups.push(g);
+  }}
+  if (vw.viewName && layerGroups.length > 0) {{
+    if (layerGroups.length > 1) {{
+      doc.selection = layerGroups;
+      doc.groupNodes(doc.selection);
+    }} else {{
+      doc.selection = layerGroups;
+    }}
+    const viewGroup = doc.selection.firstNode;
+    if (viewGroup) {{
+      doc.setLayerDescription(vw.viewName, viewGroup);
+      topLevelNodes.push(viewGroup);
+    }}
+  }} else {{
+    for (const g of layerGroups) topLevelNodes.push(g);
+  }}
 }}
-if (created.length > 1) {{
-  doc.selection = created;
+if (topLevelNodes.length > 1) {{
+  doc.selection = topLevelNodes;
   doc.groupNodes(doc.selection);
   const rootGroup = doc.selection.firstNode;
   if (rootGroup) doc.setLayerDescription({group_label:?}, rootGroup);
+}} else if (topLevelNodes.length === 1) {{
+  doc.setLayerDescription({group_label:?}, topLevelNodes[0]);
 }}
-console.log('IMPORTED_OK', created.length, doc.sessionUuid);
+console.log('IMPORTED_OK', topLevelNodes.length, doc.sessionUuid);
 "#
     )
 }
@@ -1126,6 +1178,7 @@ mod tests {
             selection_mode: "all".to_string(),
             raw_native_svg: None,
             shaded_overlays: Vec::new(),
+            sub_views: Vec::new(),
             layers,
         };
         let vis = LayerVisibility::default();
