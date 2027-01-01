@@ -243,7 +243,7 @@ impl AffinityClient {
             json!({
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": { "name": "PlastiLine", "version": "2.0.0" }
+                "clientInfo": { "name": "PlastiLine", "version": "2.0.1" }
             }),
         )?;
         if let Some(url) = self.post_url.lock().unwrap().clone() {
@@ -299,6 +299,14 @@ impl AffinityClient {
         Ok(extract_tool_text(&res))
     }
 
+    fn is_engineering_sheet(snap: &LineArtSnapshot) -> bool {
+        snap.id.starts_with("sheet_")
+            || snap
+                .raw_native_svg
+                .as_deref()
+                .map_or(false, |s| s.contains("00_Sheet_Frame"))
+    }
+
     pub fn export_snapshots(
         &mut self,
         snaps: &[LineArtSnapshot],
@@ -310,21 +318,57 @@ impl AffinityClient {
             return Err("没有可导出的线稿".to_string());
         }
 
-        // Primary path: direct MCP injection into Affinity 3.3.3 active document
-        if self.is_mcp_online() {
-            match self.export_via_mcp(snaps, vis, weight_scale, use_colors) {
-                Ok(msg) => return Ok(msg),
-                Err(_) => {
-                    // Fall through to direct layered SVG launch into installed Affinity app
-                    *self.connected.lock().unwrap() = false;
-                    *self.post_url.lock().unwrap() = None;
-                    self.initialized = false;
+        let mcp_online = self.is_mcp_online();
+        let (sheet_snaps, normal_snaps): (Vec<LineArtSnapshot>, Vec<LineArtSnapshot>) =
+            snaps.iter().cloned().partition(Self::is_engineering_sheet);
+
+        let mut messages: Vec<String> = Vec::new();
+
+        // 2D Engineering Sheets (ISO/ANSI) contain full `00_Sheet_Frame` title blocks, zone ticks & editable <text> labels:
+        // launch the complete layered SVG directly into Affinity so all text and sheet annotations stay 100% intact.
+        for sheet in &sheet_snaps {
+            let msg = self.export_via_svg_launch(
+                std::slice::from_ref(sheet),
+                vis,
+                weight_scale,
+                use_colors,
+                mcp_online,
+                true,
+            )?;
+            messages.push(msg);
+        }
+
+        if !normal_snaps.is_empty() {
+            if mcp_online {
+                match self.export_via_mcp(&normal_snaps, vis, weight_scale, use_colors) {
+                    Ok(msg) => messages.push(msg),
+                    Err(_) => {
+                        *self.connected.lock().unwrap() = false;
+                        *self.post_url.lock().unwrap() = None;
+                        self.initialized = false;
+                        messages.push(self.export_via_svg_launch(
+                            &normal_snaps,
+                            vis,
+                            weight_scale,
+                            use_colors,
+                            false,
+                            false,
+                        )?);
+                    }
                 }
+            } else {
+                messages.push(self.export_via_svg_launch(
+                    &normal_snaps,
+                    vis,
+                    weight_scale,
+                    use_colors,
+                    false,
+                    false,
+                )?);
             }
         }
 
-        // Fallback path: write clean 4-layer (or multi-view grid) SVG and hand directly to Affinity app
-        self.export_via_svg_launch(snaps, vis, weight_scale, use_colors)
+        Ok(messages.join("；"))
     }
 
     fn export_via_mcp(
@@ -395,6 +439,8 @@ impl AffinityClient {
         vis: &LayerVisibility,
         weight_scale: f64,
         use_colors: bool,
+        prefer_affinity3: bool,
+        is_sheet: bool,
     ) -> Result<String, String> {
         let base = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -408,7 +454,11 @@ impl AffinityClient {
             .unwrap_or_default()
             .as_secs();
         let filename = if snaps.len() == 1 {
-            format!("plastiline_{}_{}.svg", snaps[0].view_mode, ts)
+            if is_sheet {
+                format!("plastiline_sheet_{}.svg", ts)
+            } else {
+                format!("plastiline_{}_{}.svg", snaps[0].view_mode, ts)
+            }
         } else {
             format!("plastiline_batch_{}views_{}.svg", snaps.len(), ts)
         };
@@ -416,23 +466,39 @@ impl AffinityClient {
         let svg = build_svg_batch(snaps, vis, weight_scale, 1920.0, 1080.0, use_colors);
         std::fs::write(&svg_path, svg).map_err(|e| format!("写入分层 SVG 失败: {}", e))?;
 
-        // Find installed Affinity executable (prefer AffinityCn when Affinity 3.3.3 MCP is offline, then Affinity 3.3.3 / Designer 2)
+        // Find installed Affinity executable (when Affinity 3 MCP is active, prefer Affinity 3 directly so sheets open in the same app)
         let local_apps = base.join("Microsoft").join("WindowsApps");
-        let candidates: Vec<(PathBuf, &str)> = vec![
-            (local_apps.join("AffinityCn.exe"), "Affinity CN"),
-            (PathBuf::from(r"C:\Program Files\Affinity\Affinity\Affinity.exe"), "Affinity 3"),
-            (local_apps.join("Affinity.exe"), "Affinity"),
-            (local_apps.join("AffinityDesigner2.exe"), "Affinity Designer 2"),
-        ];
+        let candidates: Vec<(PathBuf, &str)> = if prefer_affinity3 {
+            vec![
+                (PathBuf::from(r"C:\Program Files\Affinity\Affinity\Affinity.exe"), "Affinity 3"),
+                (local_apps.join("Affinity.exe"), "Affinity"),
+                (local_apps.join("AffinityCn.exe"), "Affinity CN"),
+                (local_apps.join("AffinityDesigner2.exe"), "Affinity Designer 2"),
+            ]
+        } else {
+            vec![
+                (local_apps.join("AffinityCn.exe"), "Affinity CN"),
+                (PathBuf::from(r"C:\Program Files\Affinity\Affinity\Affinity.exe"), "Affinity 3"),
+                (local_apps.join("Affinity.exe"), "Affinity"),
+                (local_apps.join("AffinityDesigner2.exe"), "Affinity Designer 2"),
+            ]
+        };
 
         for (exe, label) in &candidates {
             if exe.exists() {
                 if Command::new(exe).arg(&svg_path).spawn().is_ok() {
-                    return Ok(format!(
-                        "已导出 {} 张分层 SVG 并直接送入 {} 打开（开启 3.3.3 MCP 可直写当前画布）",
-                        snaps.len(),
-                        label
-                    ));
+                    return Ok(if is_sheet {
+                        format!(
+                            "已将完整 2D 工程图幅（含图框、标题栏与文字）送入 {} 打开",
+                            label
+                        )
+                    } else {
+                        format!(
+                            "已导出 {} 张分层 SVG 并直接送入 {} 打开（开启 3.3.3 MCP 可直写当前画布）",
+                            snaps.len(),
+                            label
+                        )
+                    });
                 }
             }
         }
@@ -441,11 +507,15 @@ impl AffinityClient {
         let _ = Command::new("cmd")
             .args(["/C", "start", "", &svg_path.to_string_lossy()])
             .spawn();
-        Ok(format!(
-            "已导出 {} 张分层 SVG：{}（未检测到 Affinity MCP 6767）",
-            snaps.len(),
-            filename
-        ))
+        Ok(if is_sheet {
+            format!("已导出完整 2D 工程图幅 SVG：{}", filename)
+        } else {
+            format!(
+                "已导出 {} 张分层 SVG：{}（未检测到 Affinity MCP 6767）",
+                snaps.len(),
+                filename
+            )
+        })
     }
 }
 

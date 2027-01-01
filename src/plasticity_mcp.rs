@@ -373,7 +373,7 @@ impl PlasticityClient {
             json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "PlastiLine", "version": "2.0.0" }
+                "clientInfo": { "name": "PlastiLine", "version": "2.0.1" }
             }),
         )?;
         // Send initialized notification (best-effort)
@@ -2825,6 +2825,25 @@ const f2 = (v) => (Math.round(v * 100) / 100);
 const svgPaths = { silhouette: [], sharp: [], smooth: [], hidden: [] };
 const preview = { silhouette: [], sharp: [], smooth: [], hidden: [] };
 
+// Extract Plasticity per-body (or ancestor group) material color once for all target bodies
+const bodyColorMap = new Map();
+for (const bid of bodyIds) {
+  let col = null;
+  try {
+    let cur = bid;
+    while (cur !== undefined && cur !== null) {
+      let m = null;
+      try { m = scene.material(cur); } catch (_e) {}
+      if (m && typeof m.color === "string" && /^#[0-9a-fA-F]{6}$/.test(m.color)) {
+        col = m.color;
+        break;
+      }
+      try { cur = scene.parent(cur); } catch (_e) { break; }
+    }
+  } catch (_e) {}
+  if (col) bodyColorMap.set(bid, col);
+}
+
 // Add outer + inner sheet frame to preview.smooth so preview canvas shows the ISO/ANSI border!
 preview.smooth.push([
   [f2(innerL), f2(H - innerT)], [f2(innerR), f2(H - innerT)],
@@ -3161,13 +3180,16 @@ for (const vd of viewDefs) {
   const vdx = dir[0], vdy = dir[1], vdz = dir[2];
   const rawItems = [];
   const visPolylines = [];
-  const queueItem = (rawLayer, isSmoothCand, pts, dStr) => {
-    rawItems.push({ rawLayer, isSmoothCand, pts, dStr });
+  const queueItem = (rawLayer, isSmoothCand, pts, dStr, curveColor) => {
+    rawItems.push({ rawLayer, isSmoothCand, pts, dStr, curveColor });
     if (rawLayer !== "hidden" && pts && pts.length >= 2) visPolylines.push(pts);
   };
 
   for (let i = 0; i < nRows; i++) {
     const o = i * 13;
+    const bIdx = meta[o + 0];
+    const bId = meta[o + 1];
+    const curveColor = bodyColorMap.get(bId) || bodyColorMap.get(bodyIds[bIdx]) || null;
     const eId = meta[o+2], fA = meta[o+3], fB = meta[o+4];
     const c5 = meta[o+5], c7 = meta[o+7], c8 = meta[o+8], c9 = meta[o+9];
     const off = meta[o+11], len = meta[o+12];
@@ -3209,7 +3231,7 @@ for (const vd of viewDefs) {
         const ca = Math.cos(a)*rx, sa = Math.sin(a)*ry;
         pts.push([f2(cx + ca*cosR - sa*sinR), f2(cy + ca*sinR + sa*cosR)]);
       }
-      queueItem(layer, isSmoothCand, pts, d);
+      queueItem(layer, isSmoothCand, pts, d, curveColor);
     } else if (c7 === 3004 && len === 11) {
       const cx = toX(geo[off]), cy = toY(geo[off+1]);
       const rx = geo[off+2]*ndcToPx, ry = geo[off+3]*ndcToPx, rot = geo[off+4];
@@ -3218,7 +3240,7 @@ for (const vd of viewDefs) {
       const swYup = geo[off+9] ? 1 : 0, la = geo[off+10] ? 1 : 0;
       const rotDegSvg = f2(-rot * 180 / Math.PI);
       const d = `M${f2(sx)} ${f2(H - sy)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} ${la} ${1 - swYup} ${f2(ex)} ${f2(H - ey)}`;
-      queueItem(layer, isSmoothCand, sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1), d);
+      queueItem(layer, isSmoothCand, sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1), d, curveColor);
     } else if (c7 === 3009 && len >= 4) {
       const x0 = toX(geo[off]), y0 = toY(geo[off+1]);
       let d = `M${f2(x0)} ${f2(H - y0)}`;
@@ -3240,7 +3262,7 @@ for (const vd of viewDefs) {
         }
         k += 3;
       }
-      queueItem(layer, isSmoothCand, pl, d);
+      queueItem(layer, isSmoothCand, pl, d, curveColor);
     } else if (len >= 2) {
       const x0 = toX(geo[off]), y0 = toY(geo[off+1]);
       let d = `M${f2(x0)} ${f2(H - y0)}`;
@@ -3250,14 +3272,15 @@ for (const vd of viewDefs) {
         d += ` L${f2(x)} ${f2(H - y)}`;
         pl.push([f2(x), f2(y)]);
       }
-      queueItem(layer, isSmoothCand, pl, d);
+      queueItem(layer, isSmoothCand, pl, d, curveColor);
     }
   }
 
   const extMask = buildViewExteriorMask(viewMat, 1.0 / S, vd.cx, H - vd.cy, ndcToPx, visPolylines);
   for (const it of rawItems) {
+    const col = it.curveColor || null;
     if (!extMask || it.rawLayer === "hidden" || !it.pts || it.pts.length < 2) {
-      svgPaths[it.rawLayer].push(it.dStr);
+      svgPaths[it.rawLayer].push({ d: it.dStr, col });
       edgeCount++;
       if (it.pts && it.pts.length >= 2) preview[it.rawLayer].push(it.pts);
       continue;
@@ -3285,11 +3308,11 @@ for (const vd of viewDefs) {
     }
     const innerLayer = it.isSmoothCand ? "smooth" : "sharp";
     if (extCount === nSeg) {
-      svgPaths.silhouette.push(it.dStr);
+      svgPaths.silhouette.push({ d: it.dStr, col: null });
       edgeCount++;
       preview.silhouette.push(it.pts);
     } else if (extCount === 0) {
-      svgPaths[innerLayer].push(it.dStr);
+      svgPaths[innerLayer].push({ d: it.dStr, col });
       edgeCount++;
       preview[innerLayer].push(it.pts);
     } else {
@@ -3303,7 +3326,7 @@ for (const vd of viewDefs) {
           let subD = `M${f2(subPts[0][0])} ${f2(H - subPts[0][1])}`;
           for (let j = 1; j < subPts.length; j++) subD += ` L${f2(subPts[j][0])} ${f2(H - subPts[j][1])}`;
           const lyr = fv ? "silhouette" : innerLayer;
-          svgPaths[lyr].push(subD);
+          svgPaths[lyr].push({ d: subD, col: fv ? null : col });
           edgeCount++;
           preview[lyr].push(subPts);
         }
@@ -3361,7 +3384,7 @@ const tbX = innerR - tbW, tbY = innerB - tbH;
 lines.push(`    <rect x="${f2(tbX)}" y="${f2(tbY)}" width="${f2(tbW)}" height="${f2(tbH)}" fill="#F8FAFC" stroke="#0F172A" stroke-width="2"/>`);
 lines.push(`    <line x1="${f2(tbX)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(innerR)}" y2="${f2(tbY + tbH*0.45)}" stroke="#0F172A" stroke-width="1.2"/>`);
 lines.push(`    <line x1="${f2(tbX)}" y1="${f2(tbY + tbH*0.74)}" x2="${f2(innerR)}" y2="${f2(tbY + tbH*0.74)}" stroke="#0F172A" stroke-width="1"/>`);
-lines.push(`    <line x1="${f2(tbX + tbW*0.36)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.36)}" y2="${f2(innerB)}" stroke="#0F172A" stroke-width="1"/>`);
+lines.push(`    <line x1="${f2(tbX + tbW*0.36)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.36)}" y2="${f2(tbY + tbH*0.74)}" stroke="#0F172A" stroke-width="1"/>`);
 lines.push(`    <line x1="${f2(tbX + tbW*0.68)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.68)}" y2="${f2(innerB)}" stroke="#0F172A" stroke-width="1"/>`);
 
 lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + 20)}" font-size="10" fill="#64748B">TITLE / PART</text>`);
@@ -3381,24 +3404,28 @@ lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.74 + 26)}" font-si
 lines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.74 + 26)}" font-size="10" fill="#64748B">PLASTILINE · PARASOLID</text>`);
 lines.push(`  </g>`);
 
-const useCol = CONFIG.style.useColors;
-const colSil    = useCol ? "#09090B" : "#000000";
-const colSharp  = useCol ? "#18181B" : "#000000";
-const colSmooth = useCol ? "#6B7280" : "#444444";
-const colHid    = useCol ? "#9CA3AF" : "#888888";
+const colSil    = "#09090B";
+const colInner  = "#18181B";
+const colHid    = "#9CA3AF";
+const innerStrokeW = CONFIG.style.visibleStroke;
 
-const emitGroup = (id, arr, stroke, width, dash) => {
+const emitGroup = (id, arr, stroke, width, dash, allowCol) => {
   if (!arr.length || width <= 0) return;
   const dashAttr = dash ? ` stroke-dasharray="${dash}"` : "";
   lines.push(`  <g id="${id}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}>`);
-  for (const d of arr) lines.push(`    <path d="${d}"/>`);
+  for (const entry of arr) {
+    const d = typeof entry === "string" ? entry : entry.d;
+    const pcol = allowCol && entry && entry.col ? ` data-pcol="${entry.col}"` : "";
+    lines.push(`    <path d="${d}"${pcol}/>`);
+  }
   lines.push(`  </g>`);
 };
 
-emitGroup("04_Hidden_Lines", svgPaths.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`);
-emitGroup("03_Smooth_Tangent", svgPaths.smooth, colSmooth, CONFIG.style.smoothStroke, null);
-emitGroup("02_Sharp_Edges", svgPaths.sharp, colSharp, CONFIG.style.visibleStroke, null);
-emitGroup("01_Silhouette", svgPaths.silhouette, colSil, CONFIG.style.silhouetteStroke, null);
+// Bottom-to-top in SVG / Affinity: 00_Sheet_Frame -> 01_Silhouette (bottom) -> 04_Hidden_Dashed -> 03_Smooth_Tangent -> 02_Sharp_Edges (top)
+emitGroup("01_Silhouette", svgPaths.silhouette, colSil, CONFIG.style.silhouetteStroke, null, false);
+emitGroup("04_Hidden_Dashed", svgPaths.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`, true);
+emitGroup("03_Smooth_Tangent", svgPaths.smooth, colInner, innerStrokeW, null, true);
+emitGroup("02_Sharp_Edges", svgPaths.sharp, colInner, innerStrokeW, null, true);
 
 lines.push(`</svg>`);
 

@@ -2198,6 +2198,30 @@ fn emit_clamped_cubic(out: &mut String, p_prev: Pt2, p0: Pt2, p1: Pt2, p_next: P
     ));
 }
 
+fn apply_sheet_color_toggle(raw: &str, use_colors: bool) -> String {
+    if !raw.contains(" data-pcol=\"") {
+        return raw.to_string();
+    }
+    if use_colors {
+        raw.replace(" data-pcol=\"", " stroke=\"")
+    } else {
+        let mut out = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while let Some(idx) = rest.find(" data-pcol=\"") {
+            out.push_str(&rest[..idx]);
+            let after = &rest[idx + 12..];
+            if let Some(end_q) = after.find('"') {
+                rest = &after[end_q + 1..];
+            } else {
+                rest = after;
+                break;
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
 pub fn build_svg(
     snap: &LineArtSnapshot,
     vis: &LayerVisibility,
@@ -2212,7 +2236,7 @@ pub fn build_svg(
                 || raw.contains("00_Sheet_Frame")
                 || raw.contains("05_Hatching"))
         {
-            return raw.clone();
+            return apply_sheet_color_toggle(raw, use_colors);
         }
         if !raw.contains("<!-- PLASTILINE_NATIVE_HLR -->") {
             return crate::plasticity_native_svg::build_styled_native_svg(raw, vis, weight_scale);
@@ -3058,6 +3082,86 @@ mod tests {
         let js_col = build_affinity_js(&snap, &vis, 1.0, 1920.0, 1080.0, None, true);
         assert!(js_col.contains("[17,77,0,255]"), "color Affinity JS must include sharp Plasticity RGBA");
         assert!(js_col.contains("[56,101,204,255]"), "color Affinity JS must include smooth Plasticity RGBA");
+
+        // Verify 2D Engineering Sheet preserves 00_Sheet_Frame text & responds cleanly to use_colors toggle
+        let sheet_raw = concat!(
+            "<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V2 -->\n",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1188 840\">\n",
+            "  <g id=\"00_Sheet_Frame\"><text x=\"10\" y=\"20\">ISO A4</text><text x=\"30\" y=\"40\">FRONT VIEW (1:10)</text></g>\n",
+            "  <g id=\"01_Silhouette\" stroke=\"#09090B\" stroke-width=\"0.60\"><path d=\"M0 0 L10 0\"/></g>\n",
+            "  <g id=\"03_Smooth_Tangent\" stroke=\"#18181B\" stroke-width=\"0.50\"><path d=\"M1 1 L9 1\" data-pcol=\"#3865CC\"/></g>\n",
+            "  <g id=\"02_Sharp_Edges\" stroke=\"#18181B\" stroke-width=\"0.50\"><path d=\"M2 2 L8 2\" data-pcol=\"#A3FE8A\"/></g>\n",
+            "</svg>"
+        );
+        let sheet_snap = LineArtSnapshot {
+            id: "sheet_test_1".to_string(),
+            name: "工程图 #1 · ISO A4".to_string(),
+            view_mode: "iso".to_string(),
+            created_at: "00:00:00".to_string(),
+            camera: CameraState::default(),
+            bbox_mm: [100.0, 100.0, 100.0],
+            body_count: 2,
+            edge_count: 3,
+            selection_mode: "all".to_string(),
+            raw_native_svg: Some(sheet_raw.to_string()),
+            shaded_overlays: Vec::new(),
+            sub_views: Vec::new(),
+            layers: LineLayers::default(),
+        };
+        let sheet_mono = build_svg(&sheet_snap, &vis, 1.0, 1920.0, 1080.0, false);
+        assert!(sheet_mono.contains("id=\"00_Sheet_Frame\""));
+        assert!(sheet_mono.contains(">ISO A4</text>"));
+        assert!(sheet_mono.contains(">FRONT VIEW (1:10)</text>"));
+        assert!(!sheet_mono.contains("data-pcol="));
+        assert!(!sheet_mono.contains("#3865CC"));
+
+        let sheet_col = build_svg(&sheet_snap, &vis, 1.0, 1920.0, 1080.0, true);
+        assert!(sheet_col.contains("stroke=\"#3865CC\""));
+        assert!(sheet_col.contains("stroke=\"#A3FE8A\""));
+        assert!(sheet_col.find("id=\"01_Silhouette\"").unwrap() < sheet_col.find("id=\"02_Sharp_Edges\"").unwrap());
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_iso_a4_sheet_text_and_layers() {
+        let mut p = crate::plasticity_mcp::PlasticityClient::new();
+        let mut opts = HiddenLineOptions::default();
+        opts.hidden_enabled = false;
+        opts.use_colors = true;
+        let t0 = std::time::Instant::now();
+        let snap = p
+            .capture_engineering_sheet(&opts, "ISO_A4", 1)
+            .expect("capture_engineering_sheet ISO_A4 failed");
+        let ms = t0.elapsed().as_millis();
+        let vis = LayerVisibility::default();
+        let svg_mono = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, false);
+        let svg_col = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, true);
+
+        let text_cnt = svg_mono.matches("<text ").count();
+        let pos_frame = svg_mono.find("id=\"00_Sheet_Frame\"").expect("missing 00_Sheet_Frame");
+        let pos_sil = svg_mono.find("id=\"01_Silhouette\"").expect("missing 01_Silhouette");
+        let pos_sharp = svg_mono.find("id=\"02_Sharp_Edges\"").expect("missing 02_Sharp_Edges");
+        assert!(pos_frame < pos_sil && pos_sil < pos_sharp, "expected order 00_Sheet_Frame < 01_Silhouette < 02_Sharp_Edges");
+        assert!(text_cnt >= 20, "expected >= 20 <text> labels in ISO A4 sheet, got {}", text_cnt);
+        assert!(svg_mono.contains(">ISO A4</text>"));
+        assert!(svg_mono.contains("TITLE / PART"));
+        assert!(svg_mono.contains("PROJECTION"));
+        assert!(svg_mono.contains("SCALE"));
+        assert!(svg_mono.contains("BBOX:"));
+        assert!(!svg_mono.contains("data-pcol="));
+
+        let col_strokes = svg_col.matches(" stroke=\"#").count();
+        let mono_strokes = svg_mono.matches(" stroke=\"#").count();
+        println!(
+            "ISO_A4 SHEET OK in {} ms | <text> count={} | mono_strokes={} | col_strokes={} | bytes={}",
+            ms, text_cnt, mono_strokes, col_strokes, svg_mono.len()
+        );
+        if let Ok(out_dir) = std::env::var("PLASTILINE_TEST_OUT") {
+            let dir = PathBuf::from(out_dir);
+            let _ = fs::create_dir_all(&dir);
+            fs::write(dir.join("iso_a4_mono.svg"), &svg_mono).unwrap();
+            fs::write(dir.join("iso_a4_color.svg"), &svg_col).unwrap();
+        }
     }
 
     #[test]

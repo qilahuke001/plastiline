@@ -33,6 +33,7 @@
    - **整体模型最外圈识别**：修复大型多零件装配体（250+ 零件）的外轮廓错乱，把内部零件叠边、圆孔、以及零件之间的细长透底夹缝全部归入内部线组，严格只保留包住整个模型最外圈的一圈大轮廓。
    - **零断点 + 单条闭合矢量曲线**：修复细密散热锯齿与凹角断口，并将原本拆碎的上百段开放线段合并为**一整条首尾闭合的矢量曲线**（SVG 自动带 `Z` 闭合，Affinity 自动闭合曲线），全视角可直接一键实心填色。
    - **02 / 03 统一线宽 + Plasticity 材质色开关**：`02_Sharp_Edges` 与 `03_Smooth_Tangent` 统一为完全一致的线宽（默认 `1.8`）；关闭「启用颜色」时统一输出深黑色（`#18181B`），开启「启用颜色」时保持相同线宽并自动读取 Plasticity 里对应零件的材质颜色。
+   - **2D 工程图幅文字与标题栏完整导入 Affinity（v2.0.1 修复）**：导出 `ISO A3 / A4`、`ANSI B / A` 四视图工程图幅到 Affinity 时，自动保留完整的 `00_Sheet_Frame` 图框、分区标号（`1–6` / `A–D`）、视图名称比例与右下角标题栏可编辑文字，并同步支持 `01_Silhouette` 置底、`02/03` 统一线宽与 Plasticity 材质色开关。
 
 ---
 
@@ -133,7 +134,7 @@
 ## 下载与源码编译
 
 ### 直接下载（推荐）
-前往 [Releases 页面](https://github.com/qilahuke001/plastiline/releases) 下载最新 `plastiline-v2.0.0-win64.exe`，双击即可运行（无需安装 Rust）。
+前往 [Releases 页面](https://github.com/qilahuke001/plastiline/releases) 下载最新 `plastiline-v2.0.1-win64.exe`，双击即可运行（无需安装 Rust）。
 
 ### 从源码编译
 ```powershell
@@ -169,6 +170,7 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
    - **Whole-Assembly Outermost Perimeter**: Fixes multi-body (250+ parts) silhouette misdetection by strictly keeping only the single outermost contour around the entire assembly, moving internal part overlaps, circular cutouts, and narrow inter-part through-gaps into internal line groups.
    - **Zero-Break Single Closed Vector Loop**: Repairs fine serrated fin and concave-corner gaps and merges hundreds of fragmented open segments into **one continuous closed curve** (`Z`-closed in SVG, natively closed in Affinity) ready for instant solid fill across any 3D angle.
    - **Unified `02` / `03` Stroke Weight + Plasticity Material Colors**: `02_Sharp_Edges` and `03_Smooth_Tangent` now share an identical stroke weight (`1.8` default). With **Use colors** OFF, both render in uniform dark black (`#18181B`); with **Use colors** ON, both keep the exact same `1.8` weight while automatically adopting each part's Plasticity material color.
+   - **Complete 2D Engineering Sheet Title Blocks & Text in Affinity (Fixed in v2.0.1)**: Exporting `ISO A3 / A4` or `ANSI B / A` 4-view engineering sheets to Affinity now opens the full layered SVG with `00_Sheet_Frame` borders, zone ticks (`1–6` / `A–D`), view labels, and editable title block text intact, alongside v2.0.0 bottom-pinned `01_Silhouette` and Plasticity material color toggle support.
 
 ---
 
@@ -222,7 +224,7 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
 
 ## Download & Build
 
-Download the pre-built Windows executable (`plastiline-v2.0.0-win64.exe`) from the [Releases](https://github.com/qilahuke001/plastiline/releases) page, or build from source:
+Download the pre-built Windows executable (`plastiline-v2.0.1-win64.exe`) from the [Releases](https://github.com/qilahuke001/plastiline/releases) page, or build from source:
 
 ```powershell
 git clone https://github.com/qilahuke001/plastiline.git
