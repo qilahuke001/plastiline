@@ -243,7 +243,7 @@ impl AffinityClient {
             json!({
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": { "name": "PlastiLine", "version": "0.1.0" }
+                "clientInfo": { "name": "PlastiLine", "version": "2.0.0" }
             }),
         )?;
         if let Some(url) = self.post_url.lock().unwrap().clone() {
@@ -304,6 +304,7 @@ impl AffinityClient {
         snaps: &[LineArtSnapshot],
         vis: &LayerVisibility,
         weight_scale: f64,
+        use_colors: bool,
     ) -> Result<String, String> {
         if snaps.is_empty() {
             return Err("没有可导出的线稿".to_string());
@@ -311,7 +312,7 @@ impl AffinityClient {
 
         // Primary path: direct MCP injection into Affinity 3.3.3 active document
         if self.is_mcp_online() {
-            match self.export_via_mcp(snaps, vis, weight_scale) {
+            match self.export_via_mcp(snaps, vis, weight_scale, use_colors) {
                 Ok(msg) => return Ok(msg),
                 Err(_) => {
                     // Fall through to direct layered SVG launch into installed Affinity app
@@ -323,7 +324,7 @@ impl AffinityClient {
         }
 
         // Fallback path: write clean 4-layer (or multi-view grid) SVG and hand directly to Affinity app
-        self.export_via_svg_launch(snaps, vis, weight_scale)
+        self.export_via_svg_launch(snaps, vis, weight_scale, use_colors)
     }
 
     fn export_via_mcp(
@@ -331,6 +332,7 @@ impl AffinityClient {
         snaps: &[LineArtSnapshot],
         vis: &LayerVisibility,
         weight_scale: f64,
+        use_colors: bool,
     ) -> Result<String, String> {
         self.ensure_initialized()?;
         let info_txt = self.ping()?;
@@ -358,6 +360,7 @@ impl AffinityClient {
             target_w,
             target_h,
             doc_uuid.as_deref(),
+            use_colors,
         );
 
         let res = self.rpc(
@@ -391,6 +394,7 @@ impl AffinityClient {
         snaps: &[LineArtSnapshot],
         vis: &LayerVisibility,
         weight_scale: f64,
+        use_colors: bool,
     ) -> Result<String, String> {
         let base = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -409,7 +413,7 @@ impl AffinityClient {
             format!("plastiline_batch_{}views_{}.svg", snaps.len(), ts)
         };
         let svg_path = export_dir.join(&filename);
-        let svg = build_svg_batch(snaps, vis, weight_scale, 1920.0, 1080.0);
+        let svg = build_svg_batch(snaps, vis, weight_scale, 1920.0, 1080.0, use_colors);
         std::fs::write(&svg_path, svg).map_err(|e| format!("写入分层 SVG 失败: {}", e))?;
 
         // Find installed Affinity executable (prefer AffinityCn when Affinity 3.3.3 MCP is offline, then Affinity 3.3.3 / Designer 2)

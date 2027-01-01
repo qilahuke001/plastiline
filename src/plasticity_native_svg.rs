@@ -1083,6 +1083,7 @@ where
     // Remove temporary SVG from user's project/Documents directory so we never clutter their workspace
     let _ = fs::remove_file(&svg_path);
 
-    let layers = parse_plasticity_svg(&svg_text)?;
+    let mut layers = parse_plasticity_svg(&svg_text)?;
+    crate::lineart::reclassify_whole_model_outer_silhouette(&mut layers);
     Ok((svg_text, layers))
 }

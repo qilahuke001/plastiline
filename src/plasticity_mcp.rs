@@ -373,7 +373,7 @@ impl PlasticityClient {
             json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "PlastiLine", "version": "0.1.0" }
+                "clientInfo": { "name": "PlastiLine", "version": "2.0.0" }
             }),
         )?;
         // Send initialized notification (best-effort)
@@ -1075,35 +1075,51 @@ return {
             val.pointer("/meta/bboxMm/2").and_then(|v| v.as_f64()).unwrap_or(0.0),
         ];
 
-        let parse_pls_val = |v_opt: Option<&Value>| -> Vec<Vec<Pt2>> {
-            v_opt
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|pl| {
-                            let pts: Vec<Pt2> = pl
-                                .as_array()?
-                                .iter()
-                                .filter_map(|p| {
-                                    let pa = p.as_array()?;
-                                    Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
-                                })
-                                .collect();
-                            if pts.len() >= 2 { Some(pts) } else { None }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+        let parse_pls_and_cols = |v_opt: Option<&Value>, c_opt: Option<&Value>| -> (Vec<Vec<Pt2>>, Vec<Option<[u8; 3]>>) {
+            let mut pls = Vec::new();
+            let mut cols = Vec::new();
+            let col_arr = c_opt.and_then(|v| v.as_array());
+            if let Some(arr) = v_opt.and_then(|v| v.as_array()) {
+                for (i, pl) in arr.iter().enumerate() {
+                    if let Some(pts_arr) = pl.as_array() {
+                        let pts: Vec<Pt2> = pts_arr
+                            .iter()
+                            .filter_map(|p| {
+                                let pa = p.as_array()?;
+                                Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
+                            })
+                            .collect();
+                        if pts.len() >= 2 {
+                            let rgb = col_arr
+                                .and_then(|ca| ca.get(i))
+                                .and_then(|cv| cv.as_str())
+                                .and_then(crate::lineart::parse_hex_rgb);
+                            pls.push(pts);
+                            cols.push(rgb);
+                        }
+                    }
+                }
+            }
+            (pls, cols)
         };
 
-        let layers = LineLayers {
-            silhouette: parse_pls_val(val.pointer("/preview/silhouette")),
-            sharp: parse_pls_val(val.pointer("/preview/sharp")),
-            smooth: parse_pls_val(val.pointer("/preview/smooth")),
-            hidden: parse_pls_val(val.pointer("/preview/hidden")),
+        let (sil_pls, sil_cols) = parse_pls_and_cols(val.pointer("/preview/silhouette"), val.pointer("/previewColors/silhouette"));
+        let (sharp_pls, sharp_cols) = parse_pls_and_cols(val.pointer("/preview/sharp"), val.pointer("/previewColors/sharp"));
+        let (smooth_pls, smooth_cols) = parse_pls_and_cols(val.pointer("/preview/smooth"), val.pointer("/previewColors/smooth"));
+        let (hidden_pls, hidden_cols) = parse_pls_and_cols(val.pointer("/preview/hidden"), val.pointer("/previewColors/hidden"));
+
+        let mut layers = LineLayers {
+            silhouette: sil_pls,
+            sharp: sharp_pls,
+            smooth: smooth_pls,
+            hidden: hidden_pls,
+            silhouette_colors: sil_cols,
+            sharp_colors: sharp_cols,
+            smooth_colors: smooth_cols,
+            hidden_colors: hidden_cols,
         };
 
-        let sub_views: Vec<SubViewLayers> = val
+        let mut sub_views: Vec<SubViewLayers> = val
             .get("subViews")
             .and_then(|v| v.as_array())
             .map(|arr| {
@@ -1111,19 +1127,135 @@ return {
                     .filter_map(|sv| {
                         let name = sv.get("name")?.as_str()?.to_string();
                         let lyr = sv.get("layers")?;
+                        let clyr = sv.get("colors");
+                        let (s_p, s_c) = parse_pls_and_cols(lyr.get("silhouette"), clyr.and_then(|c| c.get("silhouette")));
+                        let (sh_p, sh_c) = parse_pls_and_cols(lyr.get("sharp"), clyr.and_then(|c| c.get("sharp")));
+                        let (sm_p, sm_c) = parse_pls_and_cols(lyr.get("smooth"), clyr.and_then(|c| c.get("smooth")));
+                        let (h_p, h_c) = parse_pls_and_cols(lyr.get("hidden"), clyr.and_then(|c| c.get("hidden")));
                         Some(SubViewLayers {
                             name,
                             layers: LineLayers {
-                                silhouette: parse_pls_val(lyr.get("silhouette")),
-                                sharp: parse_pls_val(lyr.get("sharp")),
-                                smooth: parse_pls_val(lyr.get("smooth")),
-                                hidden: parse_pls_val(lyr.get("hidden")),
+                                silhouette: s_p,
+                                sharp: sh_p,
+                                smooth: sm_p,
+                                hidden: h_p,
+                                silhouette_colors: s_c,
+                                sharp_colors: sh_c,
+                                smooth_colors: sm_c,
+                                hidden_colors: h_c,
                             },
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
+
+        // Run V4 zero-break closed-loop whole-model outermost silhouette pass (per sub-view for multi-view)
+        if !sub_views.is_empty() {
+            let mut combined = LineLayers {
+                silhouette: Vec::new(),
+                sharp: Vec::new(),
+                smooth: Vec::new(),
+                hidden: layers.hidden.clone(),
+                silhouette_colors: Vec::new(),
+                sharp_colors: Vec::new(),
+                smooth_colors: Vec::new(),
+                hidden_colors: layers.hidden_colors.clone(),
+            };
+            for sv in &mut sub_views {
+                crate::lineart::reclassify_whole_model_outer_silhouette(&mut sv.layers);
+                combined.silhouette.extend(sv.layers.silhouette.iter().cloned());
+                combined.sharp.extend(sv.layers.sharp.iter().cloned());
+                combined.smooth.extend(sv.layers.smooth.iter().cloned());
+                combined.silhouette_colors.extend(sv.layers.silhouette_colors.iter().copied());
+                combined.sharp_colors.extend(sv.layers.sharp_colors.iter().copied());
+                combined.smooth_colors.extend(sv.layers.smooth_colors.iter().copied());
+            }
+            layers = combined;
+        } else {
+            crate::lineart::reclassify_whole_model_outer_silhouette(&mut layers);
+        }
+
+        let has_hatching = opts.planar_enabled || opts.radial_enabled || opts.param_enabled;
+        let raw_native_svg = if !shaded_overlays.is_empty() || has_hatching {
+            Some(svg.replacen(
+                "<!-- PLASTILINE_OUTER_V2 -->",
+                "<!-- PLASTILINE_OUTER_V4 -->",
+                1,
+            ))
+        } else {
+            // Rebuild exact viewBox SVG directly from V4 single-closed-curve layers so SVG export
+            // emits true closed `<path ... Z/>` loops matching viewport & Affinity export 100%
+            let use_col = opts.use_colors;
+            let col_sil = "#09090B";
+            let col_inner = "#18181B";
+            let col_hid = if use_col { "#9CA3AF" } else { "#888888" };
+            let svg_w = if opts.selected_views.is_empty() { frame_w } else { 1920.0 };
+            let mut out = String::with_capacity(svg.len());
+            out.push_str("<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V4 -->\n");
+            out.push_str(&format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+                svg_w, svg_h, svg_w, svg_h
+            ));
+            out.push_str(&format!(
+                "  <rect id=\"Canvas_Background\" x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#FFFFFF\"/>\n",
+                svg_w, svg_h
+            ));
+            let emit_view_svg = |out: &mut String, indent: &str, lyr: &LineLayers| {
+                let dash_str = format!("{:.1} {:.1}", opts.dash_length, opts.dash_gap);
+                let inner_w = opts.visible_stroke;
+                // Bottom-to-top in SVG / Affinity: 01_Silhouette at the very bottom, then 04, 03, 02 on top
+                let specs: [(&str, &Vec<Vec<Pt2>>, &[Option<[u8; 3]>], &str, f32, Option<&str>); 4] = [
+                    ("01_Silhouette", &lyr.silhouette, &[], col_sil, opts.silhouette_stroke, None),
+                    ("04_Hidden_Dashed", &lyr.hidden, &lyr.hidden_colors, col_hid, if opts.hidden_enabled { opts.hidden_stroke } else { 0.0 }, Some(dash_str.as_str())),
+                    ("03_Smooth_Tangent", &lyr.smooth, &lyr.smooth_colors, col_inner, inner_w, None),
+                    ("02_Sharp_Edges", &lyr.sharp, &lyr.sharp_colors, col_inner, inner_w, None),
+                ];
+                for (gid, pls, cols, stroke, w, dash) in specs {
+                    if pls.is_empty() || w <= 0.0 {
+                        continue;
+                    }
+                    let dash_attr = dash.map(|d| format!(" stroke-dasharray=\"{}\"", d)).unwrap_or_default();
+                    out.push_str(&format!(
+                        "{}<g id=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}>\n",
+                        indent, gid, stroke, w, dash_attr
+                    ));
+                    for (idx, pl) in pls.iter().enumerate() {
+                        if pl.len() < 2 {
+                            continue;
+                        }
+                        let ydown: Vec<Pt2> = pl.iter().map(|p| [p[0], svg_h - p[1]]).collect();
+                        let d = crate::lineart::polyline_to_smooth_svg_path(&ydown);
+                        if !d.is_empty() {
+                            let p_stroke = if use_col {
+                                cols.get(idx).and_then(|c| *c).map(|[r, g, b]| {
+                                    format!(" stroke=\"#{:02X}{:02X}{:02X}\"", r, g, b)
+                                }).unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            out.push_str(&format!("{}  <path d=\"{}\"{}/>\n", indent, d, p_stroke));
+                        }
+                    }
+                    out.push_str(&format!("{}</g>\n", indent));
+                }
+            };
+            if sub_views.len() > 1 {
+                out.push_str("  <g id=\"PLASTILINE_MultiView\">\n");
+                for sv in &sub_views {
+                    out.push_str(&format!("    <g id=\"{}\">\n", sv.name));
+                    emit_view_svg(&mut out, "      ", &sv.layers);
+                    out.push_str("    </g>\n");
+                }
+                out.push_str("  </g>\n");
+            } else {
+                out.push_str("  <g id=\"PLASTILINE_Drawing\">\n");
+                emit_view_svg(&mut out, "    ", &layers);
+                out.push_str("  </g>\n");
+            }
+            out.push_str("</svg>\n");
+            Some(out)
+        };
 
         let dur = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1144,7 +1276,7 @@ return {
             body_count,
             edge_count,
             selection_mode,
-            raw_native_svg: Some(svg),
+            raw_native_svg,
             shaded_overlays,
             sub_views,
             layers,
@@ -1267,6 +1399,7 @@ return {
             sharp: parse_pls("/preview/sharp"),
             smooth: parse_pls("/preview/smooth"),
             hidden: parse_pls("/preview/hidden"),
+            ..Default::default()
         };
 
         let dur = SystemTime::now()
@@ -1683,6 +1816,26 @@ if (CONFIG.param.enabled) {
 
 const svgPaths = { silhouette: [], sharp: [], smooth: [], hatching: [], hidden: [] };
 const preview = { silhouette: [], sharp: [], smooth: [], hidden: [] };
+const previewColors = { silhouette: [], sharp: [], smooth: [], hidden: [] };
+
+// Extract Plasticity per-body (or ancestor group) material color once for all target bodies
+const bodyColorMap = new Map();
+for (const bid of bodyIds) {
+  let col = null;
+  try {
+    let cur = bid;
+    while (cur !== undefined && cur !== null) {
+      let m = null;
+      try { m = scene.material(cur); } catch (_e) {}
+      if (m && typeof m.color === "string" && /^#[0-9a-fA-F]{6}$/.test(m.color)) {
+        col = m.color;
+        break;
+      }
+      try { cur = scene.parent(cur); } catch (_e) { break; }
+    }
+  } catch (_e) {}
+  if (col) bodyColorMap.set(bid, col);
+}
 
 const f2 = (v) => (Math.round(v * 100) / 100);
 const inViewport = (x0, y0, x1, y1) => {
@@ -1711,7 +1864,8 @@ function sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, largeArc, sweep) 
     if (!largeArc && da < -Math.PI) da += Math.PI * 2;
     if (largeArc && da > -Math.PI) da = (Math.PI * 2 + da);
   }
-  const steps = Math.max(4, Math.min(24, Math.ceil(Math.abs(da) / (Math.PI / 12))));
+  const arcPx = Math.abs(da) * Math.max(rx, ry);
+  const steps = Math.max(6, Math.min(128, Math.ceil(Math.max(Math.abs(da) / (Math.PI / 20), arcPx / 5.0))));
   const pts = [];
   for (let s = 0; s <= steps; s++) {
     const a = a0 + da * (s / steps);
@@ -1724,7 +1878,8 @@ function sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, largeArc, sweep) 
 }
 
 function sampleCubic(p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y, out) {
-  const steps = 6;
+  const chord = Math.hypot(p3x - p0x, p3y - p0y);
+  const steps = Math.max(6, Math.min(28, Math.ceil(chord / 6.0)));
   for (let s = 1; s <= steps; s++) {
     const t = s / steps, mt = 1 - t;
     const x = mt*mt*mt*p0x + 3*mt*mt*t*c1x + 3*mt*t*t*c2x + t*t*t*p3x;
@@ -1738,20 +1893,40 @@ const maxPreviewHidden = 12000;
 const shadedBoxes = [];
 
 // Precompute per-face average normals, EXACT local edge dihedral angles (via co-located
-// vertices on shared edges), Parasolid blend/fillet faces, and mesh triangles for 2D exterior mask.
+// vertices on shared edges), Parasolid blend/fillet faces, and properly rebased global mesh
+// triangles across ALL bodies for the whole-model 2D outermost silhouette mask.
 const faceNorm = new Map();
 const pairLocalDeg = new Map();
 const blendFaces = new Set();
 let meshPos = null;
 let meshIdx = null;
 try {
-  const ff = render.facetFaces(bodyIds, { curveChordTolerance: 0.002 });
+  const facetTol = Math.max(0.00003, Math.min(0.004, diag * 0.00045));
+  const ff = render.facetFaces(bodyIds, {
+    curveChordTolerance: facetTol,
+    curveChordAngle: 5.0 * Math.PI / 180,
+  });
   const fIds = (ff && ff.faces && ff.faces.ids) || [];
   const fNorms = (ff && ff.faces && ff.faces.normals) || [];
-  const fIdx = (ff && ff.faces && ff.faces.indices) || [];
+  const rawIdx = (ff && ff.faces && ff.faces.indices) || [];
   const fGroups = (ff && ff.faces && ff.faces.groups) || [];
   meshPos = (ff && ff.faces && ff.faces.positions) || null;
-  meshIdx = fIdx.length ? fIdx : null;
+
+  // Rebase per-body 0-based vertex & face-group indices into global indices across all bodies!
+  const idxOffsets = (ff && ff.faces && ff.faces.indexOffsets) || [0, rawIdx.length];
+  const posOffsets = (ff && ff.faces && ff.faces.positionOffsets) || [0, meshPos ? meshPos.length : 0];
+  const faceOffsets = (ff && ff.faces && ff.faces.offsets) || [0, fIds.length];
+  const numBodiesF = Math.max(1, idxOffsets.length - 1);
+  const globalIdx = new Uint32Array(rawIdx.length);
+  for (let b = 0; b < numBodiesF; b++) {
+    const iStart = idxOffsets[b] || 0;
+    const iEnd = idxOffsets[b + 1] !== undefined ? idxOffsets[b + 1] : rawIdx.length;
+    const vBase = Math.floor((posOffsets[b] || 0) / 3);
+    for (let k = iStart; k < iEnd; k++) {
+      globalIdx[k] = rawIdx[k] + vBase;
+    }
+  }
+  meshIdx = globalIdx.length ? globalIdx : null;
 
   // 1) Detect true CAD fillet/blend faces via Parasolid ev.facesBlends & ev.geometryClasses
   if (fIds.length > 0) {
@@ -1773,30 +1948,37 @@ try {
 
   // 2) Build per-face average normals AND spatial vertex map for exact local dihedral angles
   const vMap = new Map();
-  const Q = 20000; // 0.05mm spatial quantization
-  for (let fi = 0; fi < fIds.length; fi++) {
-    const fid = fIds[fi];
-    const start = fGroups[fi * 2];
-    const count = fGroups[fi * 2 + 1];
-    if (!count) continue;
-    let nx = 0, ny = 0, nz = 0;
-    const visitedV = new Set();
-    for (let k = start; k < start + count; k++) {
-      const vi = fIdx[k];
-      if (visitedV.has(vi)) continue;
-      visitedV.add(vi);
-      const o = vi * 3;
-      const vnx = fNorms[o], vny = fNorms[o + 1], vnz = fNorms[o + 2];
-      nx += vnx; ny += vny; nz += vnz;
-      if (meshPos) {
-        const key = `${Math.round(meshPos[o] * Q)},${Math.round(meshPos[o + 1] * Q)},${Math.round(meshPos[o + 2] * Q)}`;
-        let list = vMap.get(key);
-        if (!list) { list = []; vMap.set(key, list); }
-        list.push(fid, vnx, vny, vnz);
+  const Q = Math.max(200, Math.min(200000, Math.round(80000 / Math.max(diag, 0.01))));
+  const doVertexHash = meshPos && (meshPos.length / 3 <= 350000);
+  for (let b = 0; b < numBodiesF; b++) {
+    const iStart = idxOffsets[b] || 0;
+    const fStart = faceOffsets[b] || 0;
+    const fEnd = faceOffsets[b + 1] !== undefined ? faceOffsets[b + 1] : fIds.length;
+    for (let fi = fStart; fi < fEnd; fi++) {
+      const fid = fIds[fi];
+      const start = iStart + (fGroups[fi * 2] || 0);
+      const count = fGroups[fi * 2 + 1] || 0;
+      if (!count) continue;
+      let nx = 0, ny = 0, nz = 0;
+      const visitedV = new Set();
+      const end = Math.min(globalIdx.length, start + count);
+      for (let k = start; k < end; k++) {
+        const vi = globalIdx[k];
+        if (visitedV.has(vi)) continue;
+        visitedV.add(vi);
+        const o = vi * 3;
+        const vnx = fNorms[o], vny = fNorms[o + 1], vnz = fNorms[o + 2];
+        nx += vnx; ny += vny; nz += vnz;
+        if (doVertexHash) {
+          const key = `${Math.round(meshPos[o] * Q)},${Math.round(meshPos[o + 1] * Q)},${Math.round(meshPos[o + 2] * Q)}`;
+          let list = vMap.get(key);
+          if (!list) { list = []; vMap.set(key, list); }
+          list.push(fid, vnx, vny, vnz);
+        }
       }
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 1e-6) faceNorm.set(fid, [nx / len, ny / len, nz / len]);
     }
-    const len = Math.hypot(nx, ny, nz);
-    if (len > 1e-6) faceNorm.set(fid, [nx / len, ny / len, nz / len]);
   }
 
   // 3) Accumulate exact local surface-normal dihedral angle at shared vertices of every adjacent face pair
@@ -1838,117 +2020,324 @@ function getLocalDihedralDeg(fA, fB) {
   return 90.0;
 }
 
-// Build a 2D flood-filled EXTERIOR background mask from the projected 3D triangles.
-// Pixels outside the outermost silhouette have ext===1; interior holes & internal overlapping parts have ext===0.
-function buildExteriorMask(viewMat, invS, cx, cy, pxScale) {
-  if (!meshPos || !meshIdx || meshPos.length < 9 || meshIdx.length < 3) return null;
-  const rx = viewMat[0], ry = viewMat[1], rz = viewMat[2];
-  const ux = viewMat[4], uy = viewMat[5], uz = viewMat[6];
-  const ex = viewMat[12], ey = viewMat[13], ez = viewMat[14];
-  const nVerts = Math.floor(meshPos.length / 3);
-  const px = new Float32Array(nVerts);
-  const py = new Float32Array(nVerts);
+// 2-pass bounded integer Chamfer (3,4) distance transform (`3 == 1.0` grid cell).
+function chamferDist34(mask, gw, gh) {
+  const INF = 1000000;
+  const dist = new Int32Array(gw * gh);
+  for (let y = 0; y < gh; y++) {
+    const row = y * gw;
+    for (let x = 0; x < gw; x++) {
+      const idx = row + x;
+      if (mask[idx]) { dist[idx] = 0; continue; }
+      let d = INF;
+      if (y > 0) {
+        const prow = idx - gw;
+        if (dist[prow] + 3 < d) d = dist[prow] + 3;
+        if (x > 0 && dist[prow - 1] + 4 < d) d = dist[prow - 1] + 4;
+        if (x + 1 < gw && dist[prow + 1] + 4 < d) d = dist[prow + 1] + 4;
+      }
+      if (x > 0 && dist[idx - 1] + 3 < d) d = dist[idx - 1] + 3;
+      dist[idx] = d;
+    }
+  }
+  for (let y = gh - 1; y >= 0; y--) {
+    const row = y * gw;
+    for (let x = gw - 1; x >= 0; x--) {
+      const idx = row + x;
+      let d = dist[idx];
+      if (d === 0) continue;
+      if (y + 1 < gh) {
+        const nrow = idx + gw;
+        if (dist[nrow] + 3 < d) d = dist[nrow] + 3;
+        if (x + 1 < gw && dist[nrow + 1] + 4 < d) d = dist[nrow + 1] + 4;
+        if (x > 0 && dist[nrow - 1] + 4 < d) d = dist[nrow - 1] + 4;
+      }
+      if (x + 1 < gw && dist[idx + 1] + 3 < d) d = dist[idx + 1] + 3;
+      dist[idx] = d;
+    }
+  }
+  return dist;
+}
+
+function collapseCollinearPts(pts) {
+  if (!pts || pts.length <= 2) return pts;
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = out[out.length - 1], b = pts[i], c = pts[i + 1];
+    const dx = c[0] - a[0], dy = c[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-5) {
+      const cross = Math.abs((b[0] - a[0]) * dy - (b[1] - a[1]) * dx) / len;
+      const dot = (b[0] - a[0]) * dx + (b[1] - a[1]) * dy;
+      if (cross < 1e-3 && dot >= 0 && dot <= len * len) continue;
+    }
+    out.push(b);
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+// Build a high-res 2D whole-model exterior mask combining rebased 3D triangles + visible 2D curve walls,
+// morphological narrow-slit closing, 4-border global exterior flood-fill, and geodesic outer-wall recovery.
+function buildExteriorMask(viewMat, invS, cx, cy, pxScale, visPolylines, clipW, clipH) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  const kScale = invS * pxScale;
-  for (let i = 0; i < nVerts; i++) {
-    const o = i * 3;
-    const dx = meshPos[o] - ex, dy = meshPos[o + 1] - ey, dz = meshPos[o + 2] - ez;
-    const sx = cx + (dx * rx + dy * ry + dz * rz) * kScale;
-    const sy = cy + (dx * ux + dy * uy + dz * uz) * kScale;
-    px[i] = sx; py[i] = sy;
-    if (sx < minX) minX = sx; if (sx > maxX) maxX = sx;
-    if (sy < minY) minY = sy; if (sy > maxY) maxY = sy;
+  for (const pl of visPolylines) {
+    for (const p of pl) {
+      if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+    }
+  }
+  if (clipW > 0 && clipH > 0) {
+    const mPad = Math.max(clipW, clipH) * 0.08;
+    minX = Math.max(minX, -mPad);
+    maxX = Math.min(maxX, clipW + mPad);
+    minY = Math.max(minY, -mPad);
+    maxY = Math.min(maxY, clipH + mPad);
   }
   const spanX = maxX - minX, spanY = maxY - minY;
-  if (!(spanX > 1e-4 && spanY > 1e-4)) return null;
-  const PAD = 6;
-  const MAX_G = 800;
-  const scale = (MAX_G - PAD * 2) / Math.max(spanX, spanY);
-  const gw = Math.max(48, Math.min(MAX_G, Math.ceil(spanX * scale) + PAD * 2 + 1));
-  const gh = Math.max(48, Math.min(MAX_G, Math.ceil(spanY * scale) + PAD * 2 + 1));
-  const occ = new Uint8Array(gw * gh);
+  if (!Number.isFinite(spanX) || !Number.isFinite(spanY) || spanX < 1e-4 || spanY < 1e-4) return null;
 
-  for (let t = 0; t + 2 < meshIdx.length; t += 3) {
-    const i0 = meshIdx[t], i1 = meshIdx[t + 1], i2 = meshIdx[t + 2];
-    const x0 = (px[i0] - minX) * scale + PAD, y0 = (py[i0] - minY) * scale + PAD;
-    const x1 = (px[i1] - minX) * scale + PAD, y1 = (py[i1] - minY) * scale + PAD;
-    const x2 = (px[i2] - minX) * scale + PAD, y2 = (py[i2] - minY) * scale + PAD;
-    let bx0 = Math.max(0, Math.floor(Math.min(x0, x1, x2)));
-    let bx1 = Math.min(gw - 1, Math.ceil(Math.max(x0, x1, x2)));
-    let by0 = Math.max(0, Math.floor(Math.min(y0, y1, y2)));
-    let by1 = Math.min(gh - 1, Math.ceil(Math.max(y0, y1, y2)));
-    const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-    if (Math.abs(area) < 1e-5) {
-      occ[Math.min(gh - 1, Math.max(0, Math.round(y0))) * gw + Math.min(gw - 1, Math.max(0, Math.round(x0)))] = 1;
-      occ[Math.min(gh - 1, Math.max(0, Math.round(y1))) * gw + Math.min(gw - 1, Math.max(0, Math.round(x1)))] = 1;
-      occ[Math.min(gh - 1, Math.max(0, Math.round(y2))) * gw + Math.min(gw - 1, Math.max(0, Math.round(x2)))] = 1;
-      continue;
+  const PAD = 36;
+  const MAX_G = 1440;
+  const scale = (MAX_G - PAD * 2) / Math.max(spanX, spanY);
+  const gw = Math.max(72, Math.min(MAX_G, Math.ceil(spanX * scale) + PAD * 2 + 1));
+  const gh = Math.max(72, Math.min(MAX_G, Math.ceil(spanY * scale) + PAD * 2 + 1));
+  const totalCells = gw * gh;
+  const occ = new Uint8Array(totalCells);
+  const wall = new Uint8Array(totalCells);
+
+  // 1) Rasterize all rebased 3D triangles with size-independent Euclidean edge tolerance (-0.35 px)
+  if (meshPos && meshIdx && meshPos.length >= 9 && meshIdx.length >= 3) {
+    const rx = viewMat[0], ry = viewMat[1], rz = viewMat[2];
+    const ux = viewMat[4], uy = viewMat[5], uz = viewMat[6];
+    const ex = viewMat[12], ey = viewMat[13], ez = viewMat[14];
+    const nVerts = Math.floor(meshPos.length / 3);
+    const px = new Float32Array(nVerts);
+    const py = new Float32Array(nVerts);
+    const kScale = invS * pxScale;
+    for (let i = 0; i < nVerts; i++) {
+      const o = i * 3;
+      const dx = meshPos[o] - ex, dy = meshPos[o + 1] - ey, dz = meshPos[o + 2] - ez;
+      px[i] = (cx + (dx * rx + dy * ry + dz * rz) * kScale - minX) * scale + PAD;
+      py[i] = (cy + (dx * ux + dy * uy + dz * uz) * kScale - minY) * scale + PAD;
     }
-    const invA = 1.0 / area;
-    for (let gy = by0; gy <= by1; gy++) {
-      const pyc = gy + 0.5;
-      const row = gy * gw;
-      for (let gx = bx0; gx <= bx1; gx++) {
-        if (occ[row + gx]) continue;
-        const pxc = gx + 0.5;
-        const w0 = ((x1 - pxc) * (y2 - pyc) - (x2 - pxc) * (y1 - pyc)) * invA;
-        const w1 = ((x2 - pxc) * (y0 - pyc) - (x0 - pxc) * (y2 - pyc)) * invA;
-        const w2 = 1.0 - w0 - w1;
-        if (w0 >= -0.01 && w1 >= -0.01 && w2 >= -0.01) {
-          occ[row + gx] = 1;
+    for (let t = 0; t + 2 < meshIdx.length; t += 3) {
+      const i0 = meshIdx[t], i1 = meshIdx[t + 1], i2 = meshIdx[t + 2];
+      const x0 = px[i0], y0 = py[i0];
+      const x1 = px[i1], y1 = py[i1];
+      const x2 = px[i2], y2 = py[i2];
+      if (Math.max(x0, x1, x2) < 1 || Math.min(x0, x1, x2) >= gw - 1 ||
+          Math.max(y0, y1, y2) < 1 || Math.min(y0, y1, y2) >= gh - 1) continue;
+      const bx0 = Math.max(1, Math.floor(Math.min(x0, x1, x2)));
+      const bx1 = Math.min(gw - 2, Math.ceil(Math.max(x0, x1, x2)));
+      const by0 = Math.max(1, Math.floor(Math.min(y0, y1, y2)));
+      const by1 = Math.min(gh - 2, Math.ceil(Math.max(y0, y1, y2)));
+      const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+      if (Math.abs(area) < 1e-4) continue;
+      const sgn = area > 0 ? 1.0 : -1.0;
+      const e0x = (y1 - y0) * sgn, e0y = -(x1 - x0) * sgn, tol0 = -0.35 * Math.hypot(e0x, e0y);
+      const e1x = (y2 - y1) * sgn, e1y = -(x2 - x1) * sgn, tol1 = -0.35 * Math.hypot(e1x, e1y);
+      const e2x = (y0 - y2) * sgn, e2y = -(x0 - x2) * sgn, tol2 = -0.35 * Math.hypot(e2x, e2y);
+      for (let gy = by0; gy <= by1; gy++) {
+        const pyc = gy + 0.5;
+        const row = gy * gw;
+        for (let gx = bx0; gx <= bx1; gx++) {
+          if (occ[row + gx]) continue;
+          const pxc = gx + 0.5;
+          if ((pxc - x0) * e0x + (pyc - y0) * e0y >= tol0 &&
+              (pxc - x1) * e1x + (pyc - y1) * e1y >= tol1 &&
+              (pxc - x2) * e2x + (pyc - y2) * e2y >= tol2) {
+            occ[row + gx] = 1;
+          }
         }
       }
     }
   }
 
-  // BFS flood-fill exterior from border pixel (0, 0)
-  const ext = new Uint8Array(gw * gh);
-  const queue = new Int32Array(gw * gh);
-  let qh = 0, qt = 0;
-  ext[0] = 1;
-  queue[qt++] = 0;
-  while (qh < qt) {
-    const idx = queue[qh++];
-    const gx = idx % gw;
-    const gy = (idx - gx) / gw;
-    if (gx > 0 && !occ[idx - 1] && !ext[idx - 1]) { ext[idx - 1] = 1; queue[qt++] = idx - 1; }
-    if (gx + 1 < gw && !occ[idx + 1] && !ext[idx + 1]) { ext[idx + 1] = 1; queue[qt++] = idx + 1; }
-    if (gy > 0 && !occ[idx - gw] && !ext[idx - gw]) { ext[idx - gw] = 1; queue[qt++] = idx - gw; }
-    if (gy + 1 < gh && !occ[idx + gw] && !ext[idx + gw]) { ext[idx + gw] = 1; queue[qt++] = idx + gw; }
+  // 2) Paint all visible HLR curves onto watertight 3x3 wall grid
+  for (const pl of visPolylines) {
+    for (let k = 0; k + 1 < pl.length; k++) {
+      const x0 = (pl[k][0] - minX) * scale + PAD, y0 = (pl[k][1] - minY) * scale + PAD;
+      const x1 = (pl[k + 1][0] - minX) * scale + PAD, y1 = (pl[k + 1][1] - minY) * scale + PAD;
+      const dx = x1 - x0, dy = y1 - y0;
+      const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) * 2.2));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const gx0 = Math.round(x0 + dx * t), gy0 = Math.round(y0 + dy * t);
+        for (let oy = -1; oy <= 1; oy++) {
+          const yy = gy0 + oy;
+          if (yy < 1 || yy >= gh - 1) continue;
+          const row = yy * gw;
+          for (let ox = -1; ox <= 1; ox++) {
+            const xx = gx0 + ox;
+            if (xx >= 1 && xx < gw - 1) wall[row + xx] = 1;
+          }
+        }
+      }
+    }
   }
 
+  // 3) Combine 3D solid interior + 2D curve walls & seal narrow inter-part open slits (< ~0.9% of model span)
+  const solid = new Uint8Array(totalCells);
+  for (let i = 0; i < totalCells; i++) solid[i] = (occ[i] | wall[i]);
+  const modelSpanCells = Math.max(spanX, spanY) * scale;
+  const rClose = Math.max(5, Math.round(modelSpanCells * 0.0045));
+  const distSolid = chamferDist34(solid, gw, gh);
+  const rCloseC34 = rClose * 3;
+  const solidDil = new Uint8Array(totalCells);
+  for (let i = 0; i < totalCells; i++) if (distSolid[i] <= rCloseC34) solidDil[i] = 1;
+
+  // 4) Multi-border 4-connected BFS flood-fill of true global exterior (`extDil`)
+  const ext = new Uint8Array(totalCells);
+  const queue = new Int32Array(totalCells);
+  let qh = 0, qt = 0;
+  for (let x = 0; x < gw; x++) {
+    const top = x, bot = (gh - 1) * gw + x;
+    if (!solidDil[top] && !ext[top]) { ext[top] = 1; queue[qt++] = top; }
+    if (!solidDil[bot] && !ext[bot]) { ext[bot] = 1; queue[qt++] = bot; }
+  }
+  for (let y = 1; y < gh - 1; y++) {
+    const left = y * gw, right = y * gw + (gw - 1);
+    if (!solidDil[left] && !ext[left]) { ext[left] = 1; queue[qt++] = left; }
+    if (!solidDil[right] && !ext[right]) { ext[right] = 1; queue[qt++] = right; }
+  }
+  while (qh < qt) {
+    const idx = queue[qh++];
+    const gx = idx % gw, gy = (idx - gx) / gw;
+    if (gx > 0 && !solidDil[idx - 1] && !ext[idx - 1]) { ext[idx - 1] = 1; queue[qt++] = idx - 1; }
+    if (gx + 1 < gw && !solidDil[idx + 1] && !ext[idx + 1]) { ext[idx + 1] = 1; queue[qt++] = idx + 1; }
+    if (gy > 0 && !solidDil[idx - gw] && !ext[idx - gw]) { ext[idx - gw] = 1; queue[qt++] = idx - gw; }
+    if (gy + 1 < gh && !solidDil[idx + gw] && !ext[idx + gw]) { ext[idx + gw] = 1; queue[qt++] = idx + gw; }
+  }
+
+  // 5) Geodesic 4-connected BFS recovery from `extDil` right up against `wall` / interior `occ`
+  const maxSteps = Math.ceil(rClose * 2.8);
+  const stepBuf = new Uint16Array(totalCells);
+  qh = 0; qt = 0;
+  for (let i = 0; i < totalCells; i++) if (ext[i]) queue[qt++] = i;
+  while (qh < qt) {
+    const idx = queue[qh++];
+    const ns = stepBuf[idx] + 1;
+    if (ns > maxSteps) continue;
+    const gx = idx % gw, gy = (idx - gx) / gw;
+    if (gx > 0 && !wall[idx - 1] && !occ[idx - 1] && !ext[idx - 1]) { ext[idx - 1] = 1; stepBuf[idx - 1] = ns; queue[qt++] = idx - 1; }
+    if (gx + 1 < gw && !wall[idx + 1] && !occ[idx + 1] && !ext[idx + 1]) { ext[idx + 1] = 1; stepBuf[idx + 1] = ns; queue[qt++] = idx + 1; }
+    if (gy > 0 && !wall[idx - gw] && !occ[idx - gw] && !ext[idx - gw]) { ext[idx - gw] = 1; stepBuf[idx - gw] = ns; queue[qt++] = idx - gw; }
+    if (gy + 1 < gh && !wall[idx + gw] && !occ[idx + gw] && !ext[idx + gw]) { ext[idx + gw] = 1; stepBuf[idx + gw] = ns; queue[qt++] = idx + gw; }
+  }
+
+  const distExt = chamferDist34(ext, gw, gh);
   const isExtAt = (gx, gy) => {
     const ix = Math.round(gx), iy = Math.round(gy);
     if (ix < 0 || ix >= gw || iy < 0 || iy >= gh) return 1;
     return ext[iy * gw + ix];
   };
+  const distExtAt = (gx, gy) => {
+    const ix = Math.round(gx), iy = Math.round(gy);
+    if (ix < 0 || ix >= gw || iy < 0 || iy >= gh) return 0;
+    return distExt[iy * gw + ix];
+  };
 
   return {
     gw, gh, minX, minY, scale, PAD, ext,
-    // Strict normal-side exterior test for a single 2D segment (ax,ay)->(bx,by).
-    // Returns true iff one normal side (at 1.6 & 3.2 grid cells) is open exterior air (ext===1)
-    // while the opposite side (at 1.6 cells) is solid interior (ext===0).
     isSegExterior(ax, ay, bx, by) {
       const tx = bx - ax, ty = by - ay;
       const tl = Math.hypot(tx, ty);
       if (tl < 1e-5) return false;
       const nx = -ty / tl, ny = tx / tl;
-      const d1 = 1.8, d2 = 3.4;
-      // Sample 3 points along long segments (25%, 50%, 75%) or midpoint for short segments
-      const fracs = (tl * scale > 6.0) ? [0.25, 0.5, 0.75] : [0.5];
+      const d1 = 2.6, d2 = 4.6;
+      const fracs = (tl * scale > 4.0) ? [0.25, 0.5, 0.75] : [0.5];
       let hits = 0;
       for (const f of fracs) {
         const mx = (ax + tx * f - minX) * scale + PAD;
         const my = (ay + ty * f - minY) * scale + PAD;
-        const p1 = isExtAt(mx + nx * d1, my + ny * d1);
-        const p2 = isExtAt(mx + nx * d2, my + ny * d2);
-        const m1 = isExtAt(mx - nx * d1, my - ny * d1);
-        const m2 = isExtAt(mx - nx * d2, my - ny * d2);
-        if (((p1 && p2) && !m1) || ((m1 && m2) && !p1)) hits++;
+        if (distExtAt(mx, my) > 9) continue;
+        const pAir = isExtAt(mx + nx * d1, my + ny * d1) && isExtAt(mx + nx * d2, my + ny * d2);
+        const mAir = isExtAt(mx - nx * d1, my - ny * d1) && isExtAt(mx - nx * d2, my - ny * d2);
+        if (pAir || mAir) hits++;
       }
       return hits * 2 >= fracs.length;
     }
   };
+}
+
+function classifyAndEmitCurve(extMask, svgHeight, rawLayer, isSmoothCand, pts, origSvgD, pushOne) {
+  if (!extMask || rawLayer === "hidden" || rawLayer === "hatching" || !pts || pts.length < 2) {
+    pushOne(rawLayer, origSvgD, pts);
+    return;
+  }
+  const scale = extMask.scale;
+  // Subdivide long segments (> 7.5 grid cells) so single straight lines crossing from exterior into interior split cleanly
+  const dense = [pts[0]];
+  for (let k = 0; k + 1 < pts.length; k++) {
+    const a = pts[k], b = pts[k + 1];
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const segCells = Math.hypot(dx, dy) * scale;
+    const nSub = segCells > 7.5 ? Math.min(256, Math.ceil(segCells / 5.0)) : 1;
+    for (let s = 1; s <= nSub; s++) {
+      const t = s / nSub;
+      dense.push([f2(a[0] + dx * t), f2(a[1] + dy * t)]);
+    }
+  }
+  const nSeg = dense.length - 1;
+  const flags = new Uint8Array(nSeg);
+  const segLenCells = new Float32Array(nSeg);
+  let extCount = 0;
+  for (let k = 0; k < nSeg; k++) {
+    const a = dense[k], b = dense[k + 1];
+    segLenCells[k] = Math.hypot(b[0] - a[0], b[1] - a[1]) * scale;
+    if (extMask.isSegExterior(a[0], a[1], b[0], b[1])) {
+      flags[k] = 1;
+      extCount++;
+    }
+  }
+  const innerLayer = isSmoothCand ? "smooth" : "sharp";
+  if (extCount === nSeg) {
+    pushOne("silhouette", origSvgD, pts);
+    return;
+  }
+  if (extCount === 0) {
+    pushOne(innerLayer, origSvgD, pts);
+    return;
+  }
+  // Mixed curve denoising: bridge short (< 7.0 cells) interior dropouts & suppress short (< 5.5 cells) grazing stubs
+  let i = 0;
+  while (i < nSeg) {
+    if (flags[i] === 0) {
+      let j = i + 1, runCells = segLenCells[i];
+      while (j < nSeg && flags[j] === 0) { runCells += segLenCells[j]; j++; }
+      if (i > 0 && j < nSeg && flags[i - 1] === 1 && flags[j] === 1 && runCells < 7.0) {
+        for (let m = i; m < j; m++) flags[m] = 1;
+      }
+      i = j;
+    } else i++;
+  }
+  i = 0;
+  while (i < nSeg) {
+    if (flags[i] === 1) {
+      let j = i + 1, runCells = segLenCells[i];
+      while (j < nSeg && flags[j] === 1) { runCells += segLenCells[j]; j++; }
+      if ((i > 0 || j < nSeg) && runCells < 5.5) {
+        for (let m = i; m < j; m++) flags[m] = 0;
+      }
+      i = j;
+    } else i++;
+  }
+  let runStart = 0;
+  while (runStart < nSeg) {
+    const fVal = flags[runStart];
+    let runEnd = runStart + 1;
+    while (runEnd < nSeg && flags[runEnd] === fVal) runEnd++;
+    const subPts = collapseCollinearPts(dense.slice(runStart, runEnd + 1));
+    if (subPts.length >= 2) {
+      let subD = `M${f2(subPts[0][0])} ${f2(svgHeight - subPts[0][1])}`;
+      for (let j = 1; j < subPts.length; j++) {
+        subD += ` L${f2(subPts[j][0])} ${f2(svgHeight - subPts[j][1])}`;
+      }
+      pushOne(fVal ? "silhouette" : innerLayer, subD, subPts);
+    }
+    runStart = runEnd;
+  }
 }
 
 const convCache = new Map();
@@ -1980,6 +2369,7 @@ const viewResults = [];
 for (const vt of viewTasks) {
   const vSvgPaths = { silhouette: [], sharp: [], smooth: [], hatching: [], hidden: [] };
   const vPreview = { silhouette: [], sharp: [], smooth: [], hidden: [] };
+  const vPreviewColors = { silhouette: [], sharp: [], smooth: [], hidden: [] };
   const prevSilLen = preview.silhouette.length;
   const prevSharpLen = preview.sharp.length;
   const prevSmoothLen = preview.smooth.length;
@@ -1998,80 +2388,20 @@ for (const vt of viewTasks) {
   const nRows = Math.floor(meta.length / 13);
   ensureConvexities(meta, nRows);
   const vdx = vt.dir[0], vdy = vt.dir[1], vdz = vt.dir[2];
-  const extMask = buildExteriorMask(viewMat, 1.0 / vt.S, vt.cx, vt.cy, pxScale);
-
-  // Emit a curve with per-segment outermost-exterior splitting into BOTH combined preview
-  // AND per-view SVG / subView buckets so multi-view exports group each view cleanly!
-  const emitClassified = (rawLayer, isSmoothCand, pts, origSvgD) => {
-    const pushOne = (lyr, dStr, plPts) => {
-      svgPaths[lyr].push(dStr);
-      vSvgPaths[lyr].push(dStr);
-      edgeCount++;
-      if (lyr !== "hidden" || preview.hidden.length < maxPreviewHidden) {
-        const targetPl = lyr === "hatching" ? preview.smooth : preview[lyr];
-        const vTargetPl = lyr === "hatching" ? vPreview.smooth : vPreview[lyr];
-        if (plPts && plPts.length >= 2) {
-          targetPl.push(plPts);
-          vTargetPl.push(plPts);
-        }
-      }
-    };
-    if (!extMask || rawLayer === "hidden" || rawLayer === "hatching" || !pts || pts.length < 2) {
-      pushOne(rawLayer, origSvgD, pts);
-      return;
-    }
-    const nSeg = pts.length - 1;
-    const flags = new Uint8Array(nSeg);
-    let extCount = 0;
-    for (let k = 0; k < nSeg; k++) {
-      if (extMask.isSegExterior(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1])) {
-        flags[k] = 1;
-        extCount++;
-      }
-    }
-    // Denoise isolated 1- or 2-segment dips/spikes on multi-segment curves
-    if (nSeg >= 3) {
-      for (let k = 1; k < nSeg - 1; k++) {
-        if (flags[k] !== flags[k - 1] && flags[k - 1] === flags[k + 1]) {
-          if (flags[k]) extCount--; else extCount++;
-          flags[k] = flags[k - 1];
-        }
-      }
-    }
-    if (nSeg >= 4) {
-      for (let k = 1; k < nSeg - 2; k++) {
-        if (flags[k - 1] === 1 && flags[k] === 0 && flags[k + 1] === 0 && flags[k + 2] === 1) {
-          flags[k] = 1; flags[k + 1] = 1; extCount += 2;
-        }
-      }
-    }
-    const innerLayer = isSmoothCand ? "smooth" : "sharp";
-    if (extCount === nSeg) {
-      pushOne("silhouette", origSvgD, pts);
-      return;
-    }
-    if (extCount === 0) {
-      pushOne(innerLayer, origSvgD, pts);
-      return;
-    }
-    // Mixed curve: split into contiguous exterior ("silhouette") and interior (innerLayer) runs
-    let runStart = 0;
-    while (runStart < nSeg) {
-      const fVal = flags[runStart];
-      let runEnd = runStart + 1;
-      while (runEnd < nSeg && flags[runEnd] === fVal) runEnd++;
-      const subPts = pts.slice(runStart, runEnd + 1);
-      let subD = `M${f2(subPts[0][0])} ${f2(H - subPts[0][1])}`;
-      for (let j = 1; j < subPts.length; j++) {
-        subD += ` L${f2(subPts[j][0])} ${f2(H - subPts[j][1])}`;
-      }
-      pushOne(fVal ? "silhouette" : innerLayer, subD, subPts);
-      runStart = runEnd;
+  const rawItems = [];
+  const visPolylines = [];
+  const queueCurve = (rawLayer, isSmoothCand, pts, origSvgD, curveColor) => {
+    rawItems.push({ rawLayer, isSmoothCand, pts, origSvgD, curveColor });
+    if (rawLayer !== "hidden" && rawLayer !== "hatching" && pts && pts.length >= 2) {
+      visPolylines.push(pts);
     }
   };
 
   for (let i = 0; i < nRows; i++) {
     const o = i * 13;
+    const bIdx = meta[o + 0];
+    const bId = meta[o + 1];
+    const curveColor = bodyColorMap.get(bId) || bodyColorMap.get(bodyIds[bIdx]) || null;
     const eId = meta[o + 2];
     const fA = meta[o + 3];
     const fB = meta[o + 4];
@@ -2105,10 +2435,6 @@ for (const vt of viewTasks) {
       const localDeg = getLocalDihedralDeg(fA, fB);
       const isBlend = blendFaces.has(fA) || blendFaces.has(fB);
       const conv = convCache.get(eId);
-      // Enhanced CAD fillet / smooth tangent classification:
-      // 1) Parasolid smooth flag (c9===1014) or smooth convexity (<=23594)
-      // 2) Exact local surface-normal dihedral angle at the shared edge < 28 deg
-      // 3) Adjacent Parasolid blend/fillet face meeting at < 45 deg (excludes 90 deg end-caps)
       isSmoothCand = (
         c9 === 1014 ||
         (conv !== undefined && conv <= 23594) ||
@@ -2131,14 +2457,14 @@ for (const vt of viewTasks) {
       const p1x = cx - rx * cosR, p1y = cy - rx * sinR;
       const rotDegSvg = f2(-rot * 180 / Math.PI);
       const pts = [];
-      const steps = 32;
+      const steps = Math.max(32, Math.min(160, Math.ceil(2 * Math.PI * Math.max(rx, ry) / 5.0)));
       for (let s = 0; s <= steps; s++) {
         const a = (s / steps) * Math.PI * 2;
         const ca = Math.cos(a) * rx, sa = Math.sin(a) * ry;
         pts.push([f2(cx + ca * cosR - sa * sinR), f2(cy + ca * sinR + sa * cosR)]);
       }
       const d = `M${f2(p0x)} ${f2(H - p0y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p1x)} ${f2(H - p1y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p0x)} ${f2(H - p0y)} Z`;
-      emitClassified(layer, isSmoothCand, pts, d);
+      queueCurve(layer, isSmoothCand, pts, d, curveColor);
     } else if (c7 === 3004 && len === 11) {
       const cx = toPxX(geo[off]), cy = toPxY(geo[off+1]);
       const rx = geo[off+2] * pxScale, ry = geo[off+3] * pxScale, rot = geo[off+4];
@@ -2151,7 +2477,7 @@ for (const vt of viewTasks) {
       const swSvg = 1 - swYup;
       const pts = sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1);
       const d = `M${f2(sx)} ${f2(H - sy)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} ${la} ${swSvg} ${f2(ex)} ${f2(H - ey)}`;
-      emitClassified(layer, isSmoothCand, pts, d);
+      queueCurve(layer, isSmoothCand, pts, d, curveColor);
     } else if (c7 === 3009 && len >= 4) {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (let k = 0; k < len; k++) {
@@ -2173,7 +2499,7 @@ for (const vt of viewTasks) {
         sampleCubic(p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y, pl);
         k += 3;
       }
-      emitClassified(layer, isSmoothCand, pl, d);
+      queueCurve(layer, isSmoothCand, pl, d, curveColor);
     } else if (len >= 2) {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (let k = 0; k < len; k++) {
@@ -2190,8 +2516,33 @@ for (const vt of viewTasks) {
         d += ` L${f2(x)} ${f2(H - y)}`;
         pl.push([f2(x), f2(y)]);
       }
-      emitClassified(layer, isSmoothCand, pl, d);
+      queueCurve(layer, isSmoothCand, pl, d, curveColor);
     }
+  }
+
+  const extMask = buildExteriorMask(
+    viewMat, 1.0 / vt.S, vt.cx, vt.cy, pxScale,
+    visPolylines, vt.clipToVp ? W : 0, vt.clipToVp ? H : 0
+  );
+  let activeCurveColor = null;
+  const pushOne = (lyr, dStr, plPts) => {
+    const col = activeCurveColor;
+    svgPaths[lyr].push({ d: dStr, col });
+    vSvgPaths[lyr].push({ d: dStr, col });
+    edgeCount++;
+    if (lyr !== "hidden" || preview.hidden.length < maxPreviewHidden) {
+      const targetKey = lyr === "hatching" ? "smooth" : lyr;
+      if (plPts && plPts.length >= 2) {
+        preview[targetKey].push(plPts);
+        previewColors[targetKey].push(col);
+        vPreview[targetKey].push(plPts);
+        vPreviewColors[targetKey].push(col);
+      }
+    }
+  };
+  for (const item of rawItems) {
+    activeCurveColor = item.curveColor || null;
+    classifyAndEmitCurve(extMask, H, item.rawLayer, item.isSmoothCand, item.pts, item.origSvgD, pushOne);
   }
 
   if (CONFIG.shaded && CONFIG.shaded.enabled) {
@@ -2236,38 +2587,43 @@ for (const vt of viewTasks) {
     groupId: vt.groupId || "View_Current",
     svgPaths: vSvgPaths,
     preview: vPreview,
+    previewColors: vPreviewColors,
     shadedSlot: vt._shadedSlot !== undefined ? vt._shadedSlot : -1,
   });
 }
 
 const useCol = CONFIG.style.useColors;
-const colSil    = useCol ? "#09090B" : "#000000";
-const colSharp  = useCol ? "#18181B" : "#000000";
-const colSmooth = useCol ? "#6B7280" : "#444444";
+const colSil    = "#09090B";
+const colInner  = "#18181B";
 const colHatch  = useCol ? "#3B82F6" : "#555555";
 const colHid    = useCol ? "#9CA3AF" : "#888888";
 
 const lines = [];
-lines.push(`<!-- PLASTILINE_NATIVE_HLR -->`);
+lines.push(`<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V2 -->`);
 lines.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
 lines.push(`  <defs><clipPath id="vp_clip"><rect x="0" y="0" width="${W}" height="${H}"/></clipPath></defs>`);
 lines.push(`  <rect id="Canvas_Background" x="0" y="0" width="${W}" height="${H}" fill="#FFFFFF"/>`);
 
-const emitGroup = (indent, id, arr, stroke, width, dash) => {
+const emitGroup = (indent, id, arr, stroke, width, dash, allowPerPathCol) => {
   if (!arr.length || width <= 0) return;
   const dashAttr = dash ? ` stroke-dasharray="${dash}"` : "";
   lines.push(`${indent}<g id="${id}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${dashAttr}>`);
-  for (const d of arr) lines.push(`${indent}  <path d="${d}"/>`);
+  for (const entry of arr) {
+    const dStr = typeof entry === "string" ? entry : entry.d;
+    const pCol = allowPerPathCol && useCol && entry && entry.col ? ` stroke="${entry.col}"` : "";
+    lines.push(`${indent}  <path d="${dStr}"${pCol}/>`);
+  }
   lines.push(`${indent}</g>`);
 };
 
 const emitViewLayers = (indent, sp, shadedSlot) => {
   if (shadedSlot >= 0) lines.push(`${indent}<!-- SHADED_SLOT_${shadedSlot} -->`);
-  emitGroup(indent, "04_Hidden_Dashed", sp.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`);
-  emitGroup(indent, "05_Hatching", sp.hatching, colHatch, Math.max(0.2, CONFIG.style.smoothStroke), null);
-  emitGroup(indent, "03_Smooth_Tangent", sp.smooth, colSmooth, CONFIG.style.smoothStroke, null);
-  emitGroup(indent, "02_Sharp_Edges", sp.sharp, colSharp, CONFIG.style.visibleStroke, null);
-  emitGroup(indent, "01_Silhouette", sp.silhouette, colSil, CONFIG.style.silhouetteStroke, null);
+  // Bottom-to-top: 01_Silhouette at bottom, 02 & 03 share identical stroke width
+  emitGroup(indent, "01_Silhouette", sp.silhouette, colSil, CONFIG.style.silhouetteStroke, null, false);
+  emitGroup(indent, "04_Hidden_Dashed", sp.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`, true);
+  emitGroup(indent, "05_Hatching", sp.hatching, colHatch, Math.max(0.2, CONFIG.style.visibleStroke), null, true);
+  emitGroup(indent, "03_Smooth_Tangent", sp.smooth, colInner, CONFIG.style.visibleStroke, null, true);
+  emitGroup(indent, "02_Sharp_Edges", sp.sharp, colInner, CONFIG.style.visibleStroke, null, true);
 };
 
 if (viewResults.length > 1) {
@@ -2301,8 +2657,9 @@ return {
   svg: lines.join("\n"),
   shadedBoxes,
   preview,
+  previewColors,
   subViews: viewResults.length > 1
-    ? viewResults.map(vr => ({ name: vr.groupId, layers: vr.preview }))
+    ? viewResults.map(vr => ({ name: vr.groupId, layers: vr.preview, colors: vr.previewColors }))
     : [],
 };
 "##;
@@ -2511,26 +2868,261 @@ const camDist = Math.max(diag * 6.0, 2.0);
 const projMat = orthoCol(-S, S, S, -S, 0.001, camDist * 4.0);
 
 const faceNorm = new Map();
+let meshPos = null;
+let meshIdx = null;
 try {
-  const ff = render.facetFaces(bodyIds, { curveChordTolerance: 0.002 });
+  const facetTol = Math.max(0.00003, Math.min(0.004, diag * 0.00045));
+  const ff = render.facetFaces(bodyIds, {
+    curveChordTolerance: facetTol,
+    curveChordAngle: 5.0 * Math.PI / 180,
+  });
   const fIds = (ff && ff.faces && ff.faces.ids) || [];
   const fNorms = (ff && ff.faces && ff.faces.normals) || [];
-  const fIdx = (ff && ff.faces && ff.faces.indices) || [];
+  const rawIdx = (ff && ff.faces && ff.faces.indices) || [];
   const fGroups = (ff && ff.faces && ff.faces.groups) || [];
-  for (let fi = 0; fi < fIds.length; fi++) {
-    const start = fGroups[fi * 2];
-    const count = fGroups[fi * 2 + 1];
-    if (!count) continue;
-    let nx = 0, ny = 0, nz = 0;
-    const step = Math.max(1, Math.floor(count / 12));
-    for (let k = start; k < start + count; k += step) {
-      const vi = fIdx[k] * 3;
-      nx += fNorms[vi]; ny += fNorms[vi + 1]; nz += fNorms[vi + 2];
+  meshPos = (ff && ff.faces && ff.faces.positions) || null;
+  const idxOffsets = (ff && ff.faces && ff.faces.indexOffsets) || [0, rawIdx.length];
+  const posOffsets = (ff && ff.faces && ff.faces.positionOffsets) || [0, meshPos ? meshPos.length : 0];
+  const faceOffsets = (ff && ff.faces && ff.faces.offsets) || [0, fIds.length];
+  const numBodiesF = Math.max(1, idxOffsets.length - 1);
+  const globalIdx = new Uint32Array(rawIdx.length);
+  for (let b = 0; b < numBodiesF; b++) {
+    const iStart = idxOffsets[b] || 0;
+    const iEnd = idxOffsets[b + 1] !== undefined ? idxOffsets[b + 1] : rawIdx.length;
+    const vBase = Math.floor((posOffsets[b] || 0) / 3);
+    for (let k = iStart; k < iEnd; k++) globalIdx[k] = rawIdx[k] + vBase;
+  }
+  meshIdx = globalIdx.length ? globalIdx : null;
+  for (let b = 0; b < numBodiesF; b++) {
+    const iStart = idxOffsets[b] || 0;
+    const fStart = faceOffsets[b] || 0;
+    const fEnd = faceOffsets[b + 1] !== undefined ? faceOffsets[b + 1] : fIds.length;
+    for (let fi = fStart; fi < fEnd; fi++) {
+      const start = iStart + (fGroups[fi * 2] || 0);
+      const count = fGroups[fi * 2 + 1] || 0;
+      if (!count) continue;
+      let nx = 0, ny = 0, nz = 0;
+      const step = Math.max(1, Math.floor(count / 12));
+      const end = Math.min(globalIdx.length, start + count);
+      for (let k = start; k < end; k += step) {
+        const vi = globalIdx[k] * 3;
+        nx += fNorms[vi]; ny += fNorms[vi + 1]; nz += fNorms[vi + 2];
+      }
+      const len = Math.hypot(nx, ny, nz);
+      if (len > 1e-6) faceNorm.set(fIds[fi], [nx / len, ny / len, nz / len]);
     }
-    const len = Math.hypot(nx, ny, nz);
-    if (len > 1e-6) faceNorm.set(fIds[fi], [nx / len, ny / len, nz / len]);
   }
 } catch (_e) {}
+
+function chamferDist34(mask, gw, gh) {
+  const INF = 1000000;
+  const dist = new Int32Array(gw * gh);
+  for (let y = 0; y < gh; y++) {
+    const row = y * gw;
+    for (let x = 0; x < gw; x++) {
+      const idx = row + x;
+      if (mask[idx]) { dist[idx] = 0; continue; }
+      let d = INF;
+      if (y > 0) {
+        const prow = idx - gw;
+        if (dist[prow] + 3 < d) d = dist[prow] + 3;
+        if (x > 0 && dist[prow - 1] + 4 < d) d = dist[prow - 1] + 4;
+        if (x + 1 < gw && dist[prow + 1] + 4 < d) d = dist[prow + 1] + 4;
+      }
+      if (x > 0 && dist[idx - 1] + 3 < d) d = dist[idx - 1] + 3;
+      dist[idx] = d;
+    }
+  }
+  for (let y = gh - 1; y >= 0; y--) {
+    const row = y * gw;
+    for (let x = gw - 1; x >= 0; x--) {
+      const idx = row + x;
+      let d = dist[idx];
+      if (d === 0) continue;
+      if (y + 1 < gh) {
+        const nrow = idx + gw;
+        if (dist[nrow] + 3 < d) d = dist[nrow] + 3;
+        if (x + 1 < gw && dist[nrow + 1] + 4 < d) d = dist[nrow + 1] + 4;
+        if (x > 0 && dist[nrow - 1] + 4 < d) d = dist[nrow - 1] + 4;
+      }
+      if (x + 1 < gw && dist[idx + 1] + 3 < d) d = dist[idx + 1] + 3;
+      dist[idx] = d;
+    }
+  }
+  return dist;
+}
+
+function collapseCollinearPts(pts) {
+  if (!pts || pts.length <= 2) return pts;
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = out[out.length - 1], b = pts[i], c = pts[i + 1];
+    const dx = c[0] - a[0], dy = c[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-5) {
+      const cross = Math.abs((b[0] - a[0]) * dy - (b[1] - a[1]) * dx) / len;
+      const dot = (b[0] - a[0]) * dx + (b[1] - a[1]) * dy;
+      if (cross < 1e-3 && dot >= 0 && dot <= len * len) continue;
+    }
+    out.push(b);
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+function buildViewExteriorMask(viewMat, invS, cx, cy, pxScale, visPolylines) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const pl of visPolylines) {
+    for (const p of pl) {
+      if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+    }
+  }
+  const spanX = maxX - minX, spanY = maxY - minY;
+  if (!Number.isFinite(spanX) || !Number.isFinite(spanY) || spanX < 1e-4 || spanY < 1e-4) return null;
+  const PAD = 32, MAX_G = 1100;
+  const scale = (MAX_G - PAD * 2) / Math.max(spanX, spanY);
+  const gw = Math.max(72, Math.min(MAX_G, Math.ceil(spanX * scale) + PAD * 2 + 1));
+  const gh = Math.max(72, Math.min(MAX_G, Math.ceil(spanY * scale) + PAD * 2 + 1));
+  const totalCells = gw * gh;
+  const occ = new Uint8Array(totalCells);
+  const wall = new Uint8Array(totalCells);
+  if (meshPos && meshIdx && meshPos.length >= 9 && meshIdx.length >= 3) {
+    const rx = viewMat[0], ry = viewMat[1], rz = viewMat[2];
+    const ux = viewMat[4], uy = viewMat[5], uz = viewMat[6];
+    const ex = viewMat[12], ey = viewMat[13], ez = viewMat[14];
+    const nVerts = Math.floor(meshPos.length / 3);
+    const px = new Float32Array(nVerts), py = new Float32Array(nVerts);
+    const kScale = invS * pxScale;
+    for (let i = 0; i < nVerts; i++) {
+      const o = i * 3;
+      const dx = meshPos[o] - ex, dy = meshPos[o + 1] - ey, dz = meshPos[o + 2] - ez;
+      px[i] = (cx + (dx * rx + dy * ry + dz * rz) * kScale - minX) * scale + PAD;
+      py[i] = (cy + (dx * ux + dy * uy + dz * uz) * kScale - minY) * scale + PAD;
+    }
+    for (let t = 0; t + 2 < meshIdx.length; t += 3) {
+      const i0 = meshIdx[t], i1 = meshIdx[t + 1], i2 = meshIdx[t + 2];
+      const x0 = px[i0], y0 = py[i0], x1 = px[i1], y1 = py[i1], x2 = px[i2], y2 = py[i2];
+      if (Math.max(x0, x1, x2) < 1 || Math.min(x0, x1, x2) >= gw - 1 ||
+          Math.max(y0, y1, y2) < 1 || Math.min(y0, y1, y2) >= gh - 1) continue;
+      const bx0 = Math.max(1, Math.floor(Math.min(x0, x1, x2)));
+      const bx1 = Math.min(gw - 2, Math.ceil(Math.max(x0, x1, x2)));
+      const by0 = Math.max(1, Math.floor(Math.min(y0, y1, y2)));
+      const by1 = Math.min(gh - 2, Math.ceil(Math.max(y0, y1, y2)));
+      const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+      if (Math.abs(area) < 1e-4) continue;
+      const sgn = area > 0 ? 1.0 : -1.0;
+      const e0x = (y1 - y0) * sgn, e0y = -(x1 - x0) * sgn, tol0 = -0.35 * Math.hypot(e0x, e0y);
+      const e1x = (y2 - y1) * sgn, e1y = -(x2 - x1) * sgn, tol1 = -0.35 * Math.hypot(e1x, e1y);
+      const e2x = (y0 - y2) * sgn, e2y = -(x0 - x2) * sgn, tol2 = -0.35 * Math.hypot(e2x, e2y);
+      for (let gy = by0; gy <= by1; gy++) {
+        const pyc = gy + 0.5, row = gy * gw;
+        for (let gx = bx0; gx <= bx1; gx++) {
+          if (occ[row + gx]) continue;
+          const pxc = gx + 0.5;
+          if ((pxc - x0) * e0x + (pyc - y0) * e0y >= tol0 &&
+              (pxc - x1) * e1x + (pyc - y1) * e1y >= tol1 &&
+              (pxc - x2) * e2x + (pyc - y2) * e2y >= tol2) occ[row + gx] = 1;
+        }
+      }
+    }
+  }
+  for (const pl of visPolylines) {
+    for (let k = 0; k + 1 < pl.length; k++) {
+      const x0 = (pl[k][0] - minX) * scale + PAD, y0 = (pl[k][1] - minY) * scale + PAD;
+      const x1 = (pl[k + 1][0] - minX) * scale + PAD, y1 = (pl[k + 1][1] - minY) * scale + PAD;
+      const dx = x1 - x0, dy = y1 - y0;
+      const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) * 2.2));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const gx0 = Math.round(x0 + dx * t), gy0 = Math.round(y0 + dy * t);
+        for (let oy = -1; oy <= 1; oy++) {
+          const yy = gy0 + oy;
+          if (yy < 1 || yy >= gh - 1) continue;
+          const row = yy * gw;
+          for (let ox = -1; ox <= 1; ox++) {
+            const xx = gx0 + ox;
+            if (xx >= 1 && xx < gw - 1) wall[row + xx] = 1;
+          }
+        }
+      }
+    }
+  }
+  const solid = new Uint8Array(totalCells);
+  for (let i = 0; i < totalCells; i++) solid[i] = (occ[i] | wall[i]);
+  const rClose = Math.max(5, Math.round(Math.max(spanX, spanY) * scale * 0.0045));
+  const distSolid = chamferDist34(solid, gw, gh);
+  const rCloseC34 = rClose * 3;
+  const solidDil = new Uint8Array(totalCells);
+  for (let i = 0; i < totalCells; i++) if (distSolid[i] <= rCloseC34) solidDil[i] = 1;
+  const ext = new Uint8Array(totalCells);
+  const queue = new Int32Array(totalCells);
+  let qh = 0, qt = 0;
+  for (let x = 0; x < gw; x++) {
+    const top = x, bot = (gh - 1) * gw + x;
+    if (!solidDil[top] && !ext[top]) { ext[top] = 1; queue[qt++] = top; }
+    if (!solidDil[bot] && !ext[bot]) { ext[bot] = 1; queue[qt++] = bot; }
+  }
+  for (let y = 1; y < gh - 1; y++) {
+    const left = y * gw, right = y * gw + (gw - 1);
+    if (!solidDil[left] && !ext[left]) { ext[left] = 1; queue[qt++] = left; }
+    if (!solidDil[right] && !ext[right]) { ext[right] = 1; queue[qt++] = right; }
+  }
+  while (qh < qt) {
+    const idx = queue[qh++];
+    const gx = idx % gw, gy = (idx - gx) / gw;
+    if (gx > 0 && !solidDil[idx - 1] && !ext[idx - 1]) { ext[idx - 1] = 1; queue[qt++] = idx - 1; }
+    if (gx + 1 < gw && !solidDil[idx + 1] && !ext[idx + 1]) { ext[idx + 1] = 1; queue[qt++] = idx + 1; }
+    if (gy > 0 && !solidDil[idx - gw] && !ext[idx - gw]) { ext[idx - gw] = 1; queue[qt++] = idx - gw; }
+    if (gy + 1 < gh && !solidDil[idx + gw] && !ext[idx + gw]) { ext[idx + gw] = 1; queue[qt++] = idx + gw; }
+  }
+  const maxSteps = Math.ceil(rClose * 2.8);
+  const stepBuf = new Uint16Array(totalCells);
+  qh = 0; qt = 0;
+  for (let i = 0; i < totalCells; i++) if (ext[i]) queue[qt++] = i;
+  while (qh < qt) {
+    const idx = queue[qh++];
+    const ns = stepBuf[idx] + 1;
+    if (ns > maxSteps) continue;
+    const gx = idx % gw, gy = (idx - gx) / gw;
+    if (gx > 0 && !wall[idx - 1] && !occ[idx - 1] && !ext[idx - 1]) { ext[idx - 1] = 1; stepBuf[idx - 1] = ns; queue[qt++] = idx - 1; }
+    if (gx + 1 < gw && !wall[idx + 1] && !occ[idx + 1] && !ext[idx + 1]) { ext[idx + 1] = 1; stepBuf[idx + 1] = ns; queue[qt++] = idx + 1; }
+    if (gy > 0 && !wall[idx - gw] && !occ[idx - gw] && !ext[idx - gw]) { ext[idx - gw] = 1; stepBuf[idx - gw] = ns; queue[qt++] = idx - gw; }
+    if (gy + 1 < gh && !wall[idx + gw] && !occ[idx + gw] && !ext[idx + gw]) { ext[idx + gw] = 1; stepBuf[idx + gw] = ns; queue[qt++] = idx + gw; }
+  }
+  const distExt = chamferDist34(ext, gw, gh);
+  const isExtAt = (gx, gy) => {
+    const ix = Math.round(gx), iy = Math.round(gy);
+    if (ix < 0 || ix >= gw || iy < 0 || iy >= gh) return 1;
+    return ext[iy * gw + ix];
+  };
+  const distExtAt = (gx, gy) => {
+    const ix = Math.round(gx), iy = Math.round(gy);
+    if (ix < 0 || ix >= gw || iy < 0 || iy >= gh) return 0;
+    return distExt[iy * gw + ix];
+  };
+  return {
+    scale,
+    isSegExterior(ax, ay, bx, by) {
+      const tx = bx - ax, ty = by - ay;
+      const tl = Math.hypot(tx, ty);
+      if (tl < 1e-5) return false;
+      const nx = -ty / tl, ny = tx / tl;
+      const d1 = 2.6, d2 = 4.6;
+      const fracs = (tl * scale > 4.0) ? [0.25, 0.5, 0.75] : [0.5];
+      let hits = 0;
+      for (const f of fracs) {
+        const mx = (ax + tx * f - minX) * scale + PAD;
+        const my = (ay + ty * f - minY) * scale + PAD;
+        if (distExtAt(mx, my) > 9) continue;
+        const pAir = isExtAt(mx + nx * d1, my + ny * d1) && isExtAt(mx + nx * d2, my + ny * d2);
+        const mAir = isExtAt(mx - nx * d1, my - ny * d1) && isExtAt(mx - nx * d2, my - ny * d2);
+        if (pAir || mAir) hits++;
+      }
+      return hits * 2 >= fracs.length;
+    }
+  };
+}
 
 const convCache = new Map();
 for (const vd of viewDefs) {
@@ -2567,6 +3159,12 @@ for (const vd of viewDefs) {
   const toX = (nx) => vd.cx + nx * ndcToPx;
   const toY = (ny) => (H - vd.cy) + ny * ndcToPx; // Y-up for preview, SVG uses H - y
   const vdx = dir[0], vdy = dir[1], vdz = dir[2];
+  const rawItems = [];
+  const visPolylines = [];
+  const queueItem = (rawLayer, isSmoothCand, pts, dStr) => {
+    rawItems.push({ rawLayer, isSmoothCand, pts, dStr });
+    if (rawLayer !== "hidden" && pts && pts.length >= 2) visPolylines.push(pts);
+  };
 
   for (let i = 0; i < nRows; i++) {
     const o = i * 13;
@@ -2575,6 +3173,7 @@ for (const vd of viewDefs) {
     const off = meta[o+11], len = meta[o+12];
     if (len <= 0) continue;
     let layer;
+    let isSmoothCand = false;
     if (c8 === 1007) {
       layer = "hidden";
     } else if (c5 === 2007) {
@@ -2590,12 +3189,9 @@ for (const vd of viewDefs) {
         const cosD = Math.max(-1, Math.min(1, nA[0]*nB[0] + nA[1]*nB[1] + nA[2]*nB[2]));
         dihedralDeg = Math.acos(cosD) * 180.0 / Math.PI;
       }
-      if (isSil) {
-        layer = "silhouette";
-      } else {
-        const conv = convCache.get(eId);
-        layer = (c9 === 1014 || (conv !== undefined && conv <= 23594) || dihedralDeg < 18.0) ? "smooth" : "sharp";
-      }
+      const conv = convCache.get(eId);
+      isSmoothCand = (c9 === 1014 || (conv !== undefined && conv <= 23594) || dihedralDeg < 18.0);
+      layer = isSil ? "silhouette" : (isSmoothCand ? "smooth" : "sharp");
     }
 
     if (c7 === 3005 && len === 5) {
@@ -2605,15 +3201,15 @@ for (const vd of viewDefs) {
       const p0x = cx + rx*cosR, p0y = cy + rx*sinR;
       const p1x = cx - rx*cosR, p1y = cy - rx*sinR;
       const rotDegSvg = f2(-rot * 180 / Math.PI);
-      svgPaths[layer].push(`M${f2(p0x)} ${f2(H - p0y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p1x)} ${f2(H - p1y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p0x)} ${f2(H - p0y)} Z`);
-      edgeCount++;
+      const d = `M${f2(p0x)} ${f2(H - p0y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p1x)} ${f2(H - p1y)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} 1 0 ${f2(p0x)} ${f2(H - p0y)} Z`;
       const pts = [];
-      for (let s = 0; s <= 28; s++) {
-        const a = (s/28)*Math.PI*2;
+      const steps = Math.max(28, Math.min(128, Math.ceil(2 * Math.PI * Math.max(rx, ry) / 5.0)));
+      for (let s = 0; s <= steps; s++) {
+        const a = (s/steps)*Math.PI*2;
         const ca = Math.cos(a)*rx, sa = Math.sin(a)*ry;
         pts.push([f2(cx + ca*cosR - sa*sinR), f2(cy + ca*sinR + sa*cosR)]);
       }
-      preview[layer].push(pts);
+      queueItem(layer, isSmoothCand, pts, d);
     } else if (c7 === 3004 && len === 11) {
       const cx = toX(geo[off]), cy = toY(geo[off+1]);
       const rx = geo[off+2]*ndcToPx, ry = geo[off+3]*ndcToPx, rot = geo[off+4];
@@ -2621,25 +3217,30 @@ for (const vd of viewDefs) {
       const ex = toX(geo[off+7]), ey = toY(geo[off+8]);
       const swYup = geo[off+9] ? 1 : 0, la = geo[off+10] ? 1 : 0;
       const rotDegSvg = f2(-rot * 180 / Math.PI);
-      svgPaths[layer].push(`M${f2(sx)} ${f2(H - sy)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} ${la} ${1 - swYup} ${f2(ex)} ${f2(H - ey)}`);
-      edgeCount++;
-      preview[layer].push(sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1));
+      const d = `M${f2(sx)} ${f2(H - sy)} A${f2(rx)} ${f2(ry)} ${rotDegSvg} ${la} ${1 - swYup} ${f2(ex)} ${f2(H - ey)}`;
+      queueItem(layer, isSmoothCand, sampleEllipseArc(cx, cy, rx, ry, rot, sx, sy, ex, ey, la === 1, swYup === 1), d);
     } else if (c7 === 3009 && len >= 4) {
       const x0 = toX(geo[off]), y0 = toY(geo[off+1]);
       let d = `M${f2(x0)} ${f2(H - y0)}`;
       const pl = [[f2(x0), f2(y0)]];
       let k = 1;
       while (k + 2 < len) {
+        const p0x = toX(geo[off+(k-1)*2]), p0y = toY(geo[off+(k-1)*2+1]);
         const c1x = toX(geo[off+k*2]), c1y = toY(geo[off+k*2+1]);
         const c2x = toX(geo[off+(k+1)*2]), c2y = toY(geo[off+(k+1)*2+1]);
         const p3x = toX(geo[off+(k+2)*2]), p3y = toY(geo[off+(k+2)*2+1]);
         d += ` C${f2(c1x)} ${f2(H - c1y)} ${f2(c2x)} ${f2(H - c2y)} ${f2(p3x)} ${f2(H - p3y)}`;
-        pl.push([f2(p3x), f2(p3y)]);
+        const stepsC = Math.max(4, Math.min(20, Math.ceil(Math.hypot(p3x - p0x, p3y - p0y) / 6.0)));
+        for (let s = 1; s <= stepsC; s++) {
+          const t = s / stepsC, mt = 1 - t;
+          pl.push([
+            f2(mt*mt*mt*p0x + 3*mt*mt*t*c1x + 3*mt*t*t*c2x + t*t*t*p3x),
+            f2(mt*mt*mt*p0y + 3*mt*mt*t*c1y + 3*mt*t*t*c2y + t*t*t*p3y)
+          ]);
+        }
         k += 3;
       }
-      svgPaths[layer].push(d);
-      edgeCount++;
-      if (pl.length >= 2) preview[layer].push(pl);
+      queueItem(layer, isSmoothCand, pl, d);
     } else if (len >= 2) {
       const x0 = toX(geo[off]), y0 = toY(geo[off+1]);
       let d = `M${f2(x0)} ${f2(H - y0)}`;
@@ -2649,9 +3250,65 @@ for (const vd of viewDefs) {
         d += ` L${f2(x)} ${f2(H - y)}`;
         pl.push([f2(x), f2(y)]);
       }
-      svgPaths[layer].push(d);
+      queueItem(layer, isSmoothCand, pl, d);
+    }
+  }
+
+  const extMask = buildViewExteriorMask(viewMat, 1.0 / S, vd.cx, H - vd.cy, ndcToPx, visPolylines);
+  for (const it of rawItems) {
+    if (!extMask || it.rawLayer === "hidden" || !it.pts || it.pts.length < 2) {
+      svgPaths[it.rawLayer].push(it.dStr);
       edgeCount++;
-      if (pl.length >= 2) preview[layer].push(pl);
+      if (it.pts && it.pts.length >= 2) preview[it.rawLayer].push(it.pts);
+      continue;
+    }
+    const scale = extMask.scale;
+    const dense = [it.pts[0]];
+    for (let k = 0; k + 1 < it.pts.length; k++) {
+      const a = it.pts[k], b = it.pts[k + 1];
+      const dx = b[0] - a[0], dy = b[1] - a[1];
+      const segCells = Math.hypot(dx, dy) * scale;
+      const nSub = segCells > 7.5 ? Math.min(256, Math.ceil(segCells / 5.0)) : 1;
+      for (let s = 1; s <= nSub; s++) {
+        const t = s / nSub;
+        dense.push([f2(a[0] + dx * t), f2(a[1] + dy * t)]);
+      }
+    }
+    const nSeg = dense.length - 1;
+    const flags = new Uint8Array(nSeg);
+    let extCount = 0;
+    for (let k = 0; k < nSeg; k++) {
+      if (extMask.isSegExterior(dense[k][0], dense[k][1], dense[k + 1][0], dense[k + 1][1])) {
+        flags[k] = 1;
+        extCount++;
+      }
+    }
+    const innerLayer = it.isSmoothCand ? "smooth" : "sharp";
+    if (extCount === nSeg) {
+      svgPaths.silhouette.push(it.dStr);
+      edgeCount++;
+      preview.silhouette.push(it.pts);
+    } else if (extCount === 0) {
+      svgPaths[innerLayer].push(it.dStr);
+      edgeCount++;
+      preview[innerLayer].push(it.pts);
+    } else {
+      let runStart = 0;
+      while (runStart < nSeg) {
+        const fv = flags[runStart];
+        let runEnd = runStart + 1;
+        while (runEnd < nSeg && flags[runEnd] === fv) runEnd++;
+        const subPts = collapseCollinearPts(dense.slice(runStart, runEnd + 1));
+        if (subPts.length >= 2) {
+          let subD = `M${f2(subPts[0][0])} ${f2(H - subPts[0][1])}`;
+          for (let j = 1; j < subPts.length; j++) subD += ` L${f2(subPts[j][0])} ${f2(H - subPts[j][1])}`;
+          const lyr = fv ? "silhouette" : innerLayer;
+          svgPaths[lyr].push(subD);
+          edgeCount++;
+          preview[lyr].push(subPts);
+        }
+        runStart = runEnd;
+      }
     }
   }
 }
@@ -2661,7 +3318,7 @@ const dimStr = `${(sizeX*1000).toFixed(1)} x ${(sizeY*1000).toFixed(1)} x ${(siz
 const projLabel = CONFIG.isAnsi ? "THIRD ANGLE (ANSI)" : "FIRST ANGLE (ISO)";
 
 const lines = [];
-lines.push(`<!-- PLASTILINE_NATIVE_HLR -->`);
+lines.push(`<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V2 -->`);
 lines.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
 lines.push(`  <rect id="Canvas_Background" x="0" y="0" width="${W}" height="${H}" fill="#FFFFFF"/>`);
 

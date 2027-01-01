@@ -26,16 +26,33 @@
 
 1. **线稿存储 + 3D 相机视角绑定回溯**：每捕捉一张线条图存进左侧列表时，会同步保存当时 Plasticity 的 3D 相机参数。之后无论模型怎么修改或旋转，只要点击左侧已存的线稿，Plasticity 的 3D 视角就会直接回溯到当时的完全一致角度，方便在同一机位继续补图、叠加局部零件线稿。
 2. **多选批量管理 · 一起导出**：先在左侧列表连续收集好说明书所需的多个视角（轴测、正视、侧视、局部细节、四视图工程图幅等），再通过多选模式一键批量导出，无需一张张重复操作。
-3. **导出 Affinity 三层嵌套独立打组（v1.9.6 新特性）**：
-   - **单视角导出**：自动按 **外轮廓（`01_Silhouette`）**、**内部结构线（`02_Sharp_Edges`）**、**圆角切线（`03_Smooth_Tangent`）**、**隐藏虚线（`04_Hidden_Dashed`）** 分别独立打组，缩放排版后一键微调各层线宽与颜色。
+3. **导出 Affinity 三层嵌套独立打组 & `01_Silhouette` 自动置底（v2.0.0 升级）**：
+   - **单视角导出**：自动按 **内部结构线（`02_Sharp_Edges`）** → **圆角切线（`03_Smooth_Tangent`）** → **隐藏虚线（`04_Hidden_Dashed`）** → **最底层外轮廓（`01_Silhouette`）** 从上到下排列；`01_Silhouette` 位于最底层且是一整条闭合曲线，在 Affinity 里直接点一下即可填底色或做剪贴蒙版，完全不会遮挡上方结构线。
    - **多视角导出（2–9 个标准视图）**：严格遵循 **整体总组（`PLASTILINE_MultiView`）→ 单视角独立组（`View_Front`、`View_Right` 等，含各自着色底图）→ 视角内 4 类线型分组** 的三层嵌套结构，既可整体缩放，又可单独拖动每个视角并微调内部线条！
-4. **纯最外轮廓 + 精确局部法向圆角判定（v1.9.5 / v1.9.6）**：采用 `0.002` 弦公差 3D 投影掩码 + `800px` 外部漫水填充 + 逐段单侧法向拆分算法，确保 360° 最外圈轮廓完整闭合无断点、内部零渗漏；并结合公共边重合顶点**精确局部曲面法线二面角**与 Parasolid `ev.facesBlends` 圆角面识别，清晰区分硬结构锐边与圆角/切缝过渡线。
+4. **整体模型单条真闭合外轮廓 + 零断点修复 + Plasticity 零件材质色联动（v2.0.0 重构）**：
+   - **整体模型最外圈识别**：修复大型多零件装配体（250+ 零件）的外轮廓错乱，把内部零件叠边、圆孔、以及零件之间的细长透底夹缝全部归入内部线组，严格只保留包住整个模型最外圈的一圈大轮廓。
+   - **零断点 + 单条闭合矢量曲线**：修复细密散热锯齿与凹角断口，并将原本拆碎的上百段开放线段合并为**一整条首尾闭合的矢量曲线**（SVG 自动带 `Z` 闭合，Affinity 自动闭合曲线），全视角可直接一键实心填色。
+   - **02 / 03 统一线宽 + Plasticity 材质色开关**：`02_Sharp_Edges` 与 `03_Smooth_Tangent` 统一为完全一致的线宽（默认 `1.8`）；关闭「启用颜色」时统一输出深黑色（`#18181B`），开启「启用颜色」时保持相同线宽并自动读取 Plasticity 里对应零件的材质颜色。
 
 ---
 
 ## 界面与效果预览
 
-### 1. v1.9.6 新特性：Affinity 三层嵌套打组 & 精确圆角/最外轮廓分离
+### 0. v2.0.0 重大更新：单条闭合外轮廓一键填色 & 多零件轮廓重构 & Plasticity 材质色联动
+
+| Affinity 实拍：正视 / 等轴测 / 顶视三视角在底层 `01_Silhouette` 单条闭合曲线上一键填底色（零漏色、不遮挡内线） |
+| :---: |
+| ![v2.0.0 单条闭合外轮廓一键填色实拍](screenshots/v200-closed-silhouette-fill-showcase.jpg) |
+
+| 254 零件复杂装配体整体最外轮廓升级前后对比（左：v1.9.6 零件级错乱 / 右：v2.0.0 整体模型唯一外轮廓） |
+| :---: |
+| ![v2.0.0 整体外轮廓升级前后对比](screenshots/v200-outer-before-after-1600.png) |
+
+| 关闭「启用颜色」：02 与 03 统一为深黑色 1.8 粗细 | 开启「启用颜色」：02 与 03 保持 1.8 一致粗细并继承 Plasticity 零件材质色 |
+| :---: | :---: |
+| ![关闭启用颜色统一深黑线宽](screenshots/v200-mono-unified-1600.png) | ![开启启用颜色继承Plasticity材质色](screenshots/v200-plasticity-material-color-1600.png) |
+
+### 1. Affinity 三层嵌套打组 & 精确圆角/最外轮廓分离
 一键导出到 Affinity 后，单视角按线型独立打组，多视角自动形成「**总组 → 单视角独立组 → 线型组**」三层嵌套结构，方便整体缩放与单视角微调：
 
 | Affinity 导出分组拆解实拍（左：合成效果 / 右上：纯最外轮廓组 / 右中：圆角切线组 / 右下：内部结构线组） |
@@ -116,7 +133,7 @@
 ## 下载与源码编译
 
 ### 直接下载（推荐）
-前往 [Releases 页面](https://github.com/qilahuke001/plastiline/releases) 下载最新 `plastiline-v1.9.6-win64.exe`，双击即可运行（无需安装 Rust）。
+前往 [Releases 页面](https://github.com/qilahuke001/plastiline/releases) 下载最新 `plastiline-v2.0.0-win64.exe`，双击即可运行（无需安装 Rust）。
 
 ### 从源码编译
 ```powershell
@@ -145,12 +162,29 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
 
 1. **Line-Art Gallery with Saved 3D Camera States**: Every captured line-art snapshot is saved to the left gallery **alongside its exact Plasticity 3D camera transform**. Whenever you need to revisit a previous angle to add new parts or update linework, simply click the saved card in the gallery and Plasticity's 3D viewport immediately syncs back to that exact camera view.
 2. **Collect First, Batch Export Together**: Capture multiple angles into the gallery, then use Multi-Select to batch-export all selected views at once.
-3. **3-Level Nested Affinity Layer Grouping for Multi-View & Post-Scale Fine-Tuning (New in v1.9.6)**:
-   - **Single View**: Automatically groups **Outer Silhouette (`01_Silhouette`)**, **Internal Structural Lines (`02_Sharp_Edges`)**, **Smooth / Fillet Tangent Lines (`03_Smooth_Tangent`)**, and **Hidden Dashed Lines (`04_Hidden_Dashed`)** independently so you can restyle stroke weights in one click after scaling.
+3. **3-Level Nested Affinity Layer Grouping & Bottom-Pinned `01_Silhouette` (Upgraded in v2.0.0)**:
+   - **Single View**: Layers are stacked top-to-bottom as `02_Sharp_Edges` → `03_Smooth_Tangent` → `04_Hidden_Dashed` → **`01_Silhouette` (bottom layer)**. Because `01_Silhouette` sits at the bottom as a single truly closed curve, you can apply a solid fill or clipping mask in Affinity in one click without ever covering internal structural linework.
    - **Multi-View (2–9 Standard Views)**: Builds an exact 3-level nested hierarchy — **Overall Group (`PLASTILINE_MultiView`) → Per-View Group (`View_Front`, `View_Right`, …, each containing its own `00_Shaded_Background`) → Per-Layer Line Groups** — so you can scale everything together, reposition any single view independently, and fine-tune each line layer inside it.
-4. **Pure Outermost Silhouette & Exact Local-Normal Fillet Detection (v1.9.5 / v1.9.6)**: Combines a `0.002`-chord 3D projected mask, `800px` exterior flood-fill, and per-segment normal-side splitting to isolate only the true 360° outermost perimeter, while shared-edge co-located vertex local dihedral angles + Parasolid `ev.facesBlends` accurately separate crisp structural creases from subtle fillet/tangent seams.
+4. **Whole-Model Single Closed Outer Silhouette & Plasticity Material Color Sync (New in v2.0.0)**:
+   - **Whole-Assembly Outermost Perimeter**: Fixes multi-body (250+ parts) silhouette misdetection by strictly keeping only the single outermost contour around the entire assembly, moving internal part overlaps, circular cutouts, and narrow inter-part through-gaps into internal line groups.
+   - **Zero-Break Single Closed Vector Loop**: Repairs fine serrated fin and concave-corner gaps and merges hundreds of fragmented open segments into **one continuous closed curve** (`Z`-closed in SVG, natively closed in Affinity) ready for instant solid fill across any 3D angle.
+   - **Unified `02` / `03` Stroke Weight + Plasticity Material Colors**: `02_Sharp_Edges` and `03_Smooth_Tangent` now share an identical stroke weight (`1.8` default). With **Use colors** OFF, both render in uniform dark black (`#18181B`); with **Use colors** ON, both keep the exact same `1.8` weight while automatically adopting each part's Plasticity material color.
 
 ---
+
+## What's New in v2.0.0 (Visual Showcase)
+
+| One-Click Solid Fill in Affinity on Bottom-Pinned Single Closed `01_Silhouette` (Front / Iso / Top Views) |
+| :---: |
+| ![v2.0.0 Closed Silhouette One-Click Fill Showcase](screenshots/v200-closed-silhouette-fill-showcase.jpg) |
+
+| 254-Part Assembly Whole-Model Outermost Silhouette: v1.9.6 (Left) vs v2.0.0 (Right) |
+| :---: |
+| ![v2.0.0 Whole-Model Outer Silhouette Before and After](screenshots/v200-outer-before-after-1600.png) |
+
+| Use Colors OFF: Unified Dark Black (`#18181B`) & 1.8 Weight | Use Colors ON: Same 1.8 Weight + Plasticity Part Material Colors |
+| :---: | :---: |
+| ![Use Colors OFF](screenshots/v200-mono-unified-1600.png) | ![Use Colors ON](screenshots/v200-plasticity-material-color-1600.png) |
 
 ## Visual Breakdown (Affinity Layer Groups)
 
@@ -188,7 +222,7 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
 
 ## Download & Build
 
-Download the pre-built Windows executable (`plastiline-v1.9.6-win64.exe`) from the [Releases](https://github.com/qilahuke001/plastiline/releases) page, or build from source:
+Download the pre-built Windows executable (`plastiline-v2.0.0-win64.exe`) from the [Releases](https://github.com/qilahuke001/plastiline/releases) page, or build from source:
 
 ```powershell
 git clone https://github.com/qilahuke001/plastiline.git

@@ -6,6 +6,17 @@ use std::path::PathBuf;
 pub type Pt2 = [f64; 2];
 pub type Seg2 = [f64; 4];
 
+pub fn parse_hex_rgb(s: &str) -> Option<[u8; 3]> {
+    let h = s.trim().strip_prefix('#')?;
+    if h.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HiddenLineOptions {
     pub view_mode: String, // "current" when selected_views is empty, else "multi"
@@ -115,6 +126,14 @@ pub struct LineLayers {
     pub sharp: Vec<Vec<Pt2>>,
     pub smooth: Vec<Vec<Pt2>>,
     pub hidden: Vec<Vec<Pt2>>,
+    #[serde(default)]
+    pub silhouette_colors: Vec<Option<[u8; 3]>>,
+    #[serde(default)]
+    pub sharp_colors: Vec<Option<[u8; 3]>>,
+    #[serde(default)]
+    pub smooth_colors: Vec<Option<[u8; 3]>>,
+    #[serde(default)]
+    pub hidden_colors: Vec<Option<[u8; 3]>>,
 }
 
 impl LineLayers {
@@ -416,7 +435,1585 @@ pub fn process_raw_view(v: &RawViewExtraction) -> LineLayers {
         sharp: finish(&sharp_clean),
         smooth: finish(&smooth_clean),
         hidden: finish(&hidden_clean),
+        ..Default::default()
     }
+}
+
+/// 2-pass integer Chamfer (3, 4) distance transform (`3 == 1.0` grid cell, `4 == sqrt(2)` diagonal).
+/// Strictly bounded O(W*H) integer loops with zero floats and zero risk of non-termination.
+fn chamfer_dist_34(mask: &[u8], gw: usize, gh: usize) -> Vec<i32> {
+    const INF: i32 = 1_000_000;
+    let mut dist = vec![INF; gw * gh];
+    for y in 0..gh {
+        let row = y * gw;
+        for x in 0..gw {
+            let idx = row + x;
+            if mask[idx] != 0 {
+                dist[idx] = 0;
+                continue;
+            }
+            let mut d = INF;
+            if y > 0 {
+                let prow = idx - gw;
+                d = d.min(dist[prow] + 3);
+                if x > 0 {
+                    d = d.min(dist[prow - 1] + 4);
+                }
+                if x + 1 < gw {
+                    d = d.min(dist[prow + 1] + 4);
+                }
+            }
+            if x > 0 {
+                d = d.min(dist[idx - 1] + 3);
+            }
+            dist[idx] = d;
+        }
+    }
+    for y in (0..gh).rev() {
+        let row = y * gw;
+        for x in (0..gw).rev() {
+            let idx = row + x;
+            let mut d = dist[idx];
+            if d == 0 {
+                continue;
+            }
+            if y + 1 < gh {
+                let nrow = idx + gw;
+                d = d.min(dist[nrow] + 3);
+                if x + 1 < gw {
+                    d = d.min(dist[nrow + 1] + 4);
+                }
+                if x > 0 {
+                    d = d.min(dist[nrow - 1] + 4);
+                }
+            }
+            if x + 1 < gw {
+                d = d.min(dist[idx + 1] + 3);
+            }
+            dist[idx] = d;
+        }
+    }
+    dist
+}
+
+/// Collapse intermediate collinear subdivision points on a straight run while keeping curve vertices intact.
+fn collapse_collinear_run(pts: &[Pt2]) -> Vec<Pt2> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(pts.len());
+    out.push(pts[0]);
+    for i in 1..(pts.len() - 1) {
+        let a = *out.last().unwrap();
+        let b = pts[i];
+        let c = pts[i + 1];
+        let dx = c[0] - a[0];
+        let dy = c[1] - a[1];
+        let len = dx.hypot(dy);
+        if len > 1e-6 {
+            let cross = ((b[0] - a[0]) * dy - (b[1] - a[1]) * dx).abs() / len;
+            let dot = (b[0] - a[0]) * dx + (b[1] - a[1]) * dy;
+            if cross < 1e-3 && dot >= 0.0 && dot <= len * len {
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    out.push(*pts.last().unwrap());
+    out
+}
+
+/// Continuity verification report for the `01_Silhouette` outer contour layer alone.
+#[derive(Debug, Clone)]
+pub struct SilhouetteContinuityReport {
+    pub sil_polylines: usize,
+    pub open_breaks: usize,
+    pub break_points: Vec<Pt2>,
+    pub tol_world: f64,
+}
+
+fn pt_to_seg_dist_sq(p: Pt2, a: Pt2, b: Pt2) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let l2 = dx * dx + dy * dy;
+    if l2 < 1e-12 {
+        let ex = p[0] - a[0];
+        let ey = p[1] - a[1];
+        return ex * ex + ey * ey;
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+    let ex = p[0] - (a[0] + dx * t);
+    let ey = p[1] - (a[1] + dy * t);
+    ex * ex + ey * ey
+}
+
+/// Measure whether `layers.silhouette` forms a continuous unbroken outer contour loop when rendered alone.
+/// An endpoint is counted as an open break iff no other silhouette segment passes within `~0.18%` of model span.
+pub fn measure_silhouette_continuity(layers: &LineLayers) -> SilhouetteContinuityReport {
+    let Some((bx0, bx1, by0, by1)) = layers.bounds() else {
+        return SilhouetteContinuityReport {
+            sil_polylines: 0,
+            open_breaks: 0,
+            break_points: Vec::new(),
+            tol_world: 0.0,
+        };
+    };
+    let span = (bx1 - bx0).max(by1 - by0).max(1e-6);
+    let tol = span * 0.0022;
+    let tol_sq = tol * tol;
+
+    // Flatten into individual segments with owning polyline index & segment index
+    let mut segs: Vec<(usize, usize, Pt2, Pt2)> = Vec::new();
+    for (pi, pl) in layers.silhouette.iter().enumerate() {
+        for (si, w) in pl.windows(2).enumerate() {
+            if (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) > 1e-7 {
+                segs.push((pi, si, w[0], w[1]));
+            }
+        }
+    }
+
+    let mut break_points: Vec<Pt2> = Vec::new();
+    for (pi, pl) in layers.silhouette.iter().enumerate() {
+        if pl.len() < 2 {
+            continue;
+        }
+        let first = pl[0];
+        let last = *pl.last().unwrap();
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= tol {
+            continue; // Closed polyline loop
+        }
+        let last_seg_idx = pl.len() - 2;
+        for &(ep, skip_si) in &[(first, 0usize), (last, last_seg_idx)] {
+            let mut connected = false;
+            for &(opi, osi, a, b) in &segs {
+                if opi == pi && osi == skip_si {
+                    continue;
+                }
+                // Skip immediately adjacent segment on the same polyline only if it shares this endpoint
+                if opi == pi && (osi + 1 == skip_si || skip_si + 1 == osi) {
+                    continue;
+                }
+                if pt_to_seg_dist_sq(ep, a, b) <= tol_sq {
+                    connected = true;
+                    break;
+                }
+            }
+            if !connected {
+                break_points.push(ep);
+            }
+        }
+    }
+
+    SilhouetteContinuityReport {
+        sil_polylines: layers.silhouette.len(),
+        open_breaks: break_points.len(),
+        break_points,
+        tol_world: tol,
+    }
+}
+
+/// Reclassify visible curves so STRICTLY ONLY the outermost contour wrapping the entire model
+/// remains in `layers.silhouette`, AND heal any small boundary gaps (fine serrated edges, concave
+/// corners, transition chamfers) using outermost boundary-hugging graph paths so the outer loop
+/// stays continuous with zero breaks when displayed alone.
+pub fn reclassify_whole_model_outer_silhouette(layers: &mut LineLayers) {
+    use std::cmp::Ordering;
+    use std::collections::{BinaryHeap, HashMap};
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut vis_count = 0usize;
+
+    for group in [&layers.silhouette, &layers.sharp, &layers.smooth] {
+        for pl in group {
+            if pl.len() >= 2 {
+                vis_count += 1;
+            }
+            for p in pl {
+                min_x = min_x.min(p[0]);
+                max_x = max_x.max(p[0]);
+                min_y = min_y.min(p[1]);
+                max_y = max_y.max(p[1]);
+            }
+        }
+    }
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    if vis_count == 0 || !span_x.is_finite() || !span_y.is_finite() || span_x < 1e-6 || span_y < 1e-6 {
+        return;
+    }
+
+    const MAX_G: usize = 2000;
+    const PAD: f64 = 48.0;
+    let scale = ((MAX_G as f64) - PAD * 2.0) / span_x.max(span_y);
+    let gw = (((span_x * scale).ceil() as usize) + (PAD as usize) * 2 + 1).clamp(80, MAX_G);
+    let gh = (((span_y * scale).ceil() as usize) + (PAD as usize) * 2 + 1).clamp(80, MAX_G);
+    let total_cells = gw * gh;
+
+    // 1. Paint all visible curves onto a tight watertight 2x2-thick wall grid (preserves fine serrated teeth & concave corners)
+    let mut wall = vec![0u8; total_cells];
+    for group in [&layers.silhouette, &layers.sharp, &layers.smooth] {
+        for pl in group {
+            for w in pl.windows(2) {
+                let x0 = (w[0][0] - min_x) * scale + PAD;
+                let y0 = (w[0][1] - min_y) * scale + PAD;
+                let x1 = (w[1][0] - min_x) * scale + PAD;
+                let y1 = (w[1][1] - min_y) * scale + PAD;
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let steps = ((dx.hypot(dy) * 2.4).ceil() as usize).max(1);
+                for s in 0..=steps {
+                    let t = (s as f64) / (steps as f64);
+                    let fx = (x0 + dx * t).floor() as isize;
+                    let fy = (y0 + dy * t).floor() as isize;
+                    for oy in 0..=1 {
+                        let yy = fy + oy;
+                        if yy < 0 || yy >= gh as isize {
+                            continue;
+                        }
+                        let row = (yy as usize) * gw;
+                        for ox in 0..=1 {
+                            let xx = fx + ox;
+                            if xx >= 0 && xx < gw as isize {
+                                wall[row + (xx as usize)] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Seal narrow open inter-part slits (< ~0.8% of whole model span) via Chamfer (3,4) dilation
+    let model_span_cells = span_x.max(span_y) * scale;
+    let r_close = ((model_span_cells * 0.004).round() as i32).max(5);
+    let dist_wall = chamfer_dist_34(&wall, gw, gh);
+    let r_close_c34 = r_close * 3;
+    let mut wall_dil = vec![0u8; total_cells];
+    for i in 0..total_cells {
+        if dist_wall[i] <= r_close_c34 {
+            wall_dil[i] = 1;
+        }
+    }
+
+    // 3. Multi-border 4-connected BFS flood-fill of true global exterior sky (`ext_dil`)
+    let mut ext_dil = vec![0u8; total_cells];
+    let mut queue = vec![0usize; total_cells];
+    let mut qh = 0usize;
+    let mut qt = 0usize;
+    for x in 0..gw {
+        let top = x;
+        let bot = (gh - 1) * gw + x;
+        if wall_dil[top] == 0 && ext_dil[top] == 0 {
+            ext_dil[top] = 1;
+            queue[qt] = top;
+            qt += 1;
+        }
+        if wall_dil[bot] == 0 && ext_dil[bot] == 0 {
+            ext_dil[bot] = 1;
+            queue[qt] = bot;
+            qt += 1;
+        }
+    }
+    for y in 1..(gh - 1) {
+        let left = y * gw;
+        let right = y * gw + (gw - 1);
+        if wall_dil[left] == 0 && ext_dil[left] == 0 {
+            ext_dil[left] = 1;
+            queue[qt] = left;
+            qt += 1;
+        }
+        if wall_dil[right] == 0 && ext_dil[right] == 0 {
+            ext_dil[right] = 1;
+            queue[qt] = right;
+            qt += 1;
+        }
+    }
+    while qh < qt {
+        let idx = queue[qh];
+        qh += 1;
+        let gx = idx % gw;
+        let gy = idx / gw;
+        if gx > 0 && wall_dil[idx - 1] == 0 && ext_dil[idx - 1] == 0 {
+            ext_dil[idx - 1] = 1;
+            queue[qt] = idx - 1;
+            qt += 1;
+        }
+        if gx + 1 < gw && wall_dil[idx + 1] == 0 && ext_dil[idx + 1] == 0 {
+            ext_dil[idx + 1] = 1;
+            queue[qt] = idx + 1;
+            qt += 1;
+        }
+        if gy > 0 && wall_dil[idx - gw] == 0 && ext_dil[idx - gw] == 0 {
+            ext_dil[idx - gw] = 1;
+            queue[qt] = idx - gw;
+            qt += 1;
+        }
+        if gy + 1 < gh && wall_dil[idx + gw] == 0 && ext_dil[idx + gw] == 0 {
+            ext_dil[idx + gw] = 1;
+            queue[qt] = idx + gw;
+            qt += 1;
+        }
+    }
+
+    // 4. Geodesic 4-connected BFS recovery from `ext_dil` right up to `wall`
+    let max_steps = ((r_close as f64) * 3.0).ceil() as u16;
+    let mut ext = ext_dil;
+    let mut step_buf = vec![0u16; total_cells];
+    qh = 0;
+    qt = 0;
+    for i in 0..total_cells {
+        if ext[i] != 0 {
+            queue[qt] = i;
+            qt += 1;
+        }
+    }
+    while qh < qt {
+        let idx = queue[qh];
+        qh += 1;
+        let ns = step_buf[idx] + 1;
+        if ns > max_steps {
+            continue;
+        }
+        let gx = idx % gw;
+        let gy = idx / gw;
+        if gx > 0 && wall[idx - 1] == 0 && ext[idx - 1] == 0 {
+            ext[idx - 1] = 1;
+            step_buf[idx - 1] = ns;
+            queue[qt] = idx - 1;
+            qt += 1;
+        }
+        if gx + 1 < gw && wall[idx + 1] == 0 && ext[idx + 1] == 0 {
+            ext[idx + 1] = 1;
+            step_buf[idx + 1] = ns;
+            queue[qt] = idx + 1;
+            qt += 1;
+        }
+        if gy > 0 && wall[idx - gw] == 0 && ext[idx - gw] == 0 {
+            ext[idx - gw] = 1;
+            step_buf[idx - gw] = ns;
+            queue[qt] = idx - gw;
+            qt += 1;
+        }
+        if gy + 1 < gh && wall[idx + gw] == 0 && ext[idx + gw] == 0 {
+            ext[idx + gw] = 1;
+            step_buf[idx + gw] = ns;
+            queue[qt] = idx + gw;
+            qt += 1;
+        }
+    }
+
+    let dist_ext = chamfer_dist_34(&ext, gw, gh);
+    let is_ext_at = |gx: f64, gy: f64| -> bool {
+        let ix = gx.round() as isize;
+        let iy = gy.round() as isize;
+        if ix < 0 || ix >= gw as isize || iy < 0 || iy >= gh as isize {
+            return true;
+        }
+        ext[(iy as usize) * gw + (ix as usize)] != 0
+    };
+    let dist_ext_at = |gx: f64, gy: f64| -> i32 {
+        let ix = gx.round() as isize;
+        let iy = gy.round() as isize;
+        if ix < 0 || ix >= gw as isize || iy < 0 || iy >= gh as isize {
+            return 0;
+        }
+        dist_ext[(iy as usize) * gw + (ix as usize)]
+    };
+
+    let is_subseg_exterior = |ax: f64, ay: f64, bx: f64, by: f64| -> bool {
+        let tx = bx - ax;
+        let ty = by - ay;
+        let tl = tx.hypot(ty);
+        if tl < 1e-7 {
+            return false;
+        }
+        let nx = -ty / tl;
+        let ny = tx / tl;
+        let ux = tx / tl;
+        let uy = ty / tl;
+        let d1 = 2.0;
+        let d2 = 3.8;
+        let seg_cells = tl * scale;
+        let fracs: &[f64] = if seg_cells > 4.0 {
+            &[0.25, 0.5, 0.75]
+        } else {
+            &[0.5]
+        };
+        let mut hits = 0usize;
+        for &f in fracs {
+            let mx = (ax + tx * f - min_x) * scale + PAD;
+            let my = (ay + ty * f - min_y) * scale + PAD;
+            let de = dist_ext_at(mx, my);
+            if de > 7 {
+                continue;
+            }
+            let p1 = is_ext_at(mx + nx * d1, my + ny * d1);
+            let m1 = is_ext_at(mx - nx * d1, my - ny * d1);
+            let p_air = p1
+                && (is_ext_at(mx + nx * d2, my + ny * d2)
+                    || is_ext_at(mx + (nx * 0.866 + ux * 0.5) * d2, my + (ny * 0.866 + uy * 0.5) * d2)
+                    || is_ext_at(mx + (nx * 0.866 - ux * 0.5) * d2, my + (ny * 0.866 - uy * 0.5) * d2));
+            let m_air = m1
+                && (is_ext_at(mx - nx * d2, my - ny * d2)
+                    || is_ext_at(mx + (-nx * 0.866 + ux * 0.5) * d2, my + (-ny * 0.866 + uy * 0.5) * d2)
+                    || is_ext_at(mx + (-nx * 0.866 - ux * 0.5) * d2, my + (-ny * 0.866 - uy * 0.5) * d2));
+            // Also accept short fine-feature segments (e.g. serrated teeth) whose midpoint directly touches `ext`
+            let tight_touch = seg_cells <= 8.0 && de <= 4 && (p1 || m1);
+            if p_air || m_air || tight_touch {
+                hits += 1;
+            }
+        }
+        hits * 2 >= fracs.len()
+    };
+
+    let old_sil = std::mem::take(&mut layers.silhouette);
+    let old_sharp = std::mem::take(&mut layers.sharp);
+    let old_smooth = std::mem::take(&mut layers.smooth);
+    let old_sil_cols = std::mem::take(&mut layers.silhouette_colors);
+    let old_sharp_cols = std::mem::take(&mut layers.sharp_colors);
+    let old_smooth_cols = std::mem::take(&mut layers.smooth_colors);
+
+    // Track every subdivided atomic segment so Stage 3 topological gap-healing can promote exact outer bridge segments
+    struct SegItem {
+        a: Pt2,
+        b: Pt2,
+        origin_smooth: bool,
+        is_sil: bool,
+        len_cells: f64,
+        mid_dist_ext: i32,
+        color: Option<[u8; 3]>,
+    }
+    let mut all_segs: Vec<SegItem> = Vec::with_capacity((old_sil.len() + old_sharp.len() + old_smooth.len()) * 3);
+    let mut direct_sil: Vec<Vec<Pt2>> = Vec::new();
+    let mut direct_sharp: Vec<Vec<Pt2>> = Vec::new();
+    let mut direct_smooth: Vec<Vec<Pt2>> = Vec::new();
+    let mut direct_sharp_cols: Vec<Option<[u8; 3]>> = Vec::new();
+    let mut direct_smooth_cols: Vec<Option<[u8; 3]>> = Vec::new();
+
+    // Pass 1: Classify every polyline; keep pure non-boundary internal polylines intact for speed,
+    // and feed all boundary-band polylines (`min_dist_ext <= 36`) into the atomic segment graph!
+    let mut ingest_polyline = |pl: Vec<Pt2>, origin_smooth: bool, color: Option<[u8; 3]>| {
+        if pl.len() < 2 {
+            return;
+        }
+        let mut near_boundary = false;
+        for p in &pl {
+            let gx = (p[0] - min_x) * scale + PAD;
+            let gy = (p[1] - min_y) * scale + PAD;
+            if dist_ext_at(gx, gy) <= 36 {
+                near_boundary = true;
+                break;
+            }
+        }
+        if !near_boundary {
+            // Deep interior polyline: check segment midpoints for very long chords just in case
+            for w in pl.windows(2) {
+                let mx = ((w[0][0] + w[1][0]) * 0.5 - min_x) * scale + PAD;
+                let my = ((w[0][1] + w[1][1]) * 0.5 - min_y) * scale + PAD;
+                if dist_ext_at(mx, my) <= 36 {
+                    near_boundary = true;
+                    break;
+                }
+            }
+        }
+        if !near_boundary {
+            if origin_smooth {
+                direct_smooth.push(pl);
+                direct_smooth_cols.push(color);
+            } else {
+                direct_sharp.push(pl);
+                direct_sharp_cols.push(color);
+            }
+            return;
+        }
+
+        // Subdivide long boundary-band segments (> 6.5 cells) into ~4.5-cell atomic segments
+        let mut dense: Vec<Pt2> = Vec::with_capacity(pl.len() + 8);
+        dense.push(pl[0]);
+        for w in pl.windows(2) {
+            let dx = w[1][0] - w[0][0];
+            let dy = w[1][1] - w[0][1];
+            let seg_cells = dx.hypot(dy) * scale;
+            let n_sub = if seg_cells > 6.5 {
+                ((seg_cells / 4.5).ceil() as usize).min(256)
+            } else {
+                1
+            };
+            for s in 1..=n_sub {
+                let t = (s as f64) / (n_sub as f64);
+                dense.push([w[0][0] + dx * t, w[0][1] + dy * t]);
+            }
+        }
+
+        let n_seg = dense.len() - 1;
+        let mut flags = vec![0u8; n_seg];
+        let mut seg_lens = vec![0.0_f64; n_seg];
+        let mut seg_dists = vec![0i32; n_seg];
+        let mut ext_count = 0usize;
+        for k in 0..n_seg {
+            let a = dense[k];
+            let b = dense[k + 1];
+            let lc = (b[0] - a[0]).hypot(b[1] - a[1]) * scale;
+            seg_lens[k] = lc;
+            let mx = ((a[0] + b[0]) * 0.5 - min_x) * scale + PAD;
+            let my = ((a[1] + b[1]) * 0.5 - min_y) * scale + PAD;
+            seg_dists[k] = dist_ext_at(mx, my);
+            if is_subseg_exterior(a[0], a[1], b[0], b[1]) {
+                flags[k] = 1;
+                ext_count += 1;
+            }
+        }
+
+        // Bridge short (< 8.0 cells) interior dips sandwiched between two exterior runs on the same curve
+        if ext_count > 0 && ext_count < n_seg {
+            let mut i = 0usize;
+            while i < n_seg {
+                if flags[i] == 0 {
+                    let mut j = i + 1;
+                    let mut run_cells = seg_lens[i];
+                    while j < n_seg && flags[j] == 0 {
+                        run_cells += seg_lens[j];
+                        j += 1;
+                    }
+                    if i > 0 && j < n_seg && flags[i - 1] == 1 && flags[j] == 1 && run_cells < 8.0 {
+                        for f in &mut flags[i..j] {
+                            *f = 1;
+                        }
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            // Only suppress ultra-tiny (< 2.2 cells) isolated specks on mixed curves
+            i = 0;
+            while i < n_seg {
+                if flags[i] == 1 {
+                    let mut j = i + 1;
+                    let mut run_cells = seg_lens[i];
+                    while j < n_seg && flags[j] == 1 {
+                        run_cells += seg_lens[j];
+                        j += 1;
+                    }
+                    if (i > 0 || j < n_seg) && run_cells < 2.2 {
+                        for f in &mut flags[i..j] {
+                            *f = 0;
+                        }
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        // Collapse contiguous uniform runs on this curve, keeping atomic segments near boundary for Stage 3 healing
+        let mut run_start = 0usize;
+        while run_start < n_seg {
+            let fv = flags[run_start];
+            let mut run_end = run_start + 1;
+            while run_end < n_seg && flags[run_end] == fv {
+                run_end += 1;
+            }
+            let sub = collapse_collinear_run(&dense[run_start..=run_end]);
+            // If this run is completely inside (`fv == 0`) AND far from boundary (`min dist > 30`), emit directly
+            let min_d = seg_dists[run_start..run_end].iter().copied().min().unwrap_or(999);
+            if fv == 0 && min_d > 30 {
+                if sub.len() >= 2 {
+                    if origin_smooth {
+                        direct_smooth.push(sub);
+                        direct_smooth_cols.push(color);
+                    } else {
+                        direct_sharp.push(sub);
+                        direct_sharp_cols.push(color);
+                    }
+                }
+            } else {
+                for k in run_start..run_end {
+                    if seg_lens[k] > 1e-5 {
+                        all_segs.push(SegItem {
+                            a: dense[k],
+                            b: dense[k + 1],
+                            origin_smooth,
+                            is_sil: fv == 1,
+                            len_cells: seg_lens[k],
+                            mid_dist_ext: seg_dists[k],
+                            color,
+                        });
+                    }
+                }
+            }
+            run_start = run_end;
+        }
+    };
+
+    for (idx, pl) in old_sil.into_iter().enumerate() {
+        let col = old_sil_cols.get(idx).copied().flatten();
+        ingest_polyline(pl, false, col);
+    }
+    for (idx, pl) in old_sharp.into_iter().enumerate() {
+        let col = old_sharp_cols.get(idx).copied().flatten();
+        ingest_polyline(pl, false, col);
+    }
+    for (idx, pl) in old_smooth.into_iter().enumerate() {
+        let col = old_smooth_cols.get(idx).copied().flatten();
+        ingest_polyline(pl, true, col);
+    }
+
+    // Pass 2 (Stage 3): Topological Closed-Loop Gap-Healing on boundary-band segment graph!
+    // Cluster near-coincident endpoints within `snap_tol = 1.6 / scale` into shared graph vertices.
+    let snap_tol = 1.6 / scale;
+    let snap_tol_sq = snap_tol * snap_tol;
+    let bucket_size = snap_tol.max(1e-6);
+    let mut node_pts: Vec<Pt2> = Vec::new();
+    let mut buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut get_or_add_node = |p: Pt2| -> usize {
+        let bx = (p[0] / bucket_size).floor() as i64;
+        let by = (p[1] / bucket_size).floor() as i64;
+        let mut best: Option<(usize, f64)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(list) = buckets.get(&(bx + dx, by + dy)) {
+                    for &nid in list {
+                        let q = node_pts[nid];
+                        let d2 = (p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]);
+                        if d2 <= snap_tol_sq {
+                            if best.map_or(true, |(_, bd)| d2 < bd) {
+                                best = Some((nid, d2));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((nid, _)) = best {
+            return nid;
+        }
+        let nid = node_pts.len();
+        node_pts.push(p);
+        buckets.entry((bx, by)).or_default().push(nid);
+        nid
+    };
+
+    let mut seg_nodes: Vec<(usize, usize)> = Vec::with_capacity(all_segs.len());
+    let mut adj: Vec<Vec<(usize, usize)>> = Vec::new(); // node -> [(neighbor_node, seg_idx)]
+    for (si, seg) in all_segs.iter().enumerate() {
+        let u = get_or_add_node(seg.a);
+        let v = get_or_add_node(seg.b);
+        seg_nodes.push((u, v));
+        let needed = u.max(v) + 1;
+        if adj.len() < needed {
+            adj.resize_with(needed, Vec::new);
+        }
+        if u != v {
+            adj[u].push((v, si));
+            adj[v].push((u, si));
+        }
+    }
+    drop(get_or_add_node);
+    let n_nodes = node_pts.len();
+
+    // Helper: compute silhouette degree of every node
+    let compute_sil_deg = |segs: &[SegItem], sn: &[(usize, usize)]| -> Vec<usize> {
+        let mut deg = vec![0usize; n_nodes];
+        for (i, s) in segs.iter().enumerate() {
+            if s.is_sil {
+                let (u, v) = sn[i];
+                if u != v {
+                    deg[u] += 1;
+                    deg[v] += 1;
+                }
+            }
+        }
+        deg
+    };
+
+    // Iteratively heal open silhouette endpoints (degree == 1) via boundary-hugging Dijkstra over internal edges
+    #[derive(Copy, Clone)]
+    struct DState {
+        cost: f64,
+        len_cells: f64,
+        node: usize,
+    }
+    impl PartialEq for DState {
+        fn eq(&self, other: &Self) -> bool {
+            self.cost.to_bits() == other.cost.to_bits() && self.node == other.node
+        }
+    }
+    impl Eq for DState {}
+    impl Ord for DState {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other
+                .cost
+                .partial_cmp(&self.cost)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| self.node.cmp(&other.node))
+        }
+    }
+    impl PartialOrd for DState {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let max_bridge_len_cells = (model_span_cells * 0.11).clamp(60.0, 260.0);
+    let max_bridge_dist_ext = 30; // <= 10 grid cells from true global exterior `ext == 1`
+
+    for _round in 0..3 {
+        let sil_deg = compute_sil_deg(&all_segs, &seg_nodes);
+        let dangling: Vec<usize> = (0..n_nodes).filter(|&nid| sil_deg[nid] == 1).collect();
+        if dangling.is_empty() {
+            break;
+        }
+        let mut healed_any = false;
+        let mut resolved = vec![false; n_nodes];
+
+        for &start in &dangling {
+            if resolved[start] {
+                continue;
+            }
+            // Verify still degree 1
+            let cur_deg = adj[start].iter().filter(|&&(_, si)| all_segs[si].is_sil).count();
+            if cur_deg != 1 {
+                continue;
+            }
+
+            // Collect immediate silhouette neighbor(s) within 2 hops along silhouette so we don't shortcut our own edge
+            let mut self_near = vec![false; n_nodes];
+            self_near[start] = true;
+            for &(nb, si) in &adj[start] {
+                if all_segs[si].is_sil {
+                    self_near[nb] = true;
+                    for &(nb2, si2) in &adj[nb] {
+                        if all_segs[si2].is_sil {
+                            self_near[nb2] = true;
+                        }
+                    }
+                }
+            }
+
+            let mut best_cost: HashMap<usize, f64> = HashMap::new();
+            let mut parent: HashMap<usize, (usize, usize)> = HashMap::new();
+            let mut heap: BinaryHeap<DState> = BinaryHeap::new();
+            best_cost.insert(start, 0.0);
+            heap.push(DState {
+                cost: 0.0,
+                len_cells: 0.0,
+                node: start,
+            });
+
+            let mut found_target: Option<usize> = None;
+            let mut visited_count = 0usize;
+
+            while let Some(st) = heap.pop() {
+                if let Some(&bc) = best_cost.get(&st.node) {
+                    if st.cost > bc + 1e-9 {
+                        continue;
+                    }
+                }
+                visited_count += 1;
+                if visited_count > 1800 {
+                    break;
+                }
+                if st.node != start && !self_near[st.node] {
+                    let t_deg = adj[st.node].iter().filter(|&&(_, si)| all_segs[si].is_sil).count();
+                    if t_deg == 1 || (t_deg >= 2 && st.len_cells >= 2.0 && st.len_cells <= 45.0) {
+                        found_target = Some(st.node);
+                        break;
+                    }
+                }
+                for &(nb, si) in &adj[st.node] {
+                    let seg = &all_segs[si];
+                    if seg.is_sil {
+                        continue;
+                    }
+                    if seg.mid_dist_ext > max_bridge_dist_ext {
+                        continue;
+                    }
+                    let next_len = st.len_cells + seg.len_cells;
+                    if next_len > max_bridge_len_cells {
+                        continue;
+                    }
+                    // Strongly prefer segments hugging the true global exterior (`mid_dist_ext` near 0)
+                    let penalty = 1.0 + 0.65 * (seg.mid_dist_ext as f64);
+                    let next_cost = st.cost + seg.len_cells.max(0.25) * penalty;
+                    if best_cost.get(&nb).map_or(true, |&prev| next_cost < prev) {
+                        best_cost.insert(nb, next_cost);
+                        parent.insert(nb, (st.node, si));
+                        heap.push(DState {
+                            cost: next_cost,
+                            len_cells: next_len,
+                            node: nb,
+                        });
+                    }
+                }
+            }
+
+            if let Some(target) = found_target {
+                let mut cur = target;
+                while cur != start {
+                    if let Some(&(prev, si)) = parent.get(&cur) {
+                        all_segs[si].is_sil = true;
+                        cur = prev;
+                    } else {
+                        break;
+                    }
+                }
+                resolved[start] = true;
+                resolved[target] = true;
+                healed_any = true;
+            }
+        }
+        if !healed_any {
+            break;
+        }
+    }
+
+    // Pass 3: Prune tiny inward dead-end spurs (length < 8 cells) branching off a closed loop (deg >= 3 -> deg == 1)
+    let mut pruned = true;
+    while pruned {
+        pruned = false;
+        let sil_deg = compute_sil_deg(&all_segs, &seg_nodes);
+        for nid in 0..n_nodes {
+            if sil_deg[nid] != 1 {
+                continue;
+            }
+            // Walk chain from degree-1 tip until hitting a junction (deg >= 3) or another dead end
+            let mut chain_segs: Vec<usize> = Vec::new();
+            let mut chain_len = 0.0_f64;
+            let mut cur = nid;
+            let mut prev_seg = usize::MAX;
+            let mut hit_junction = false;
+            while chain_len < 9.0 {
+                let next_opt = adj[cur]
+                    .iter()
+                    .copied()
+                    .find(|&(_, si)| all_segs[si].is_sil && si != prev_seg);
+                let Some((nb, si)) = next_opt else { break };
+                chain_segs.push(si);
+                chain_len += all_segs[si].len_cells;
+                prev_seg = si;
+                cur = nb;
+                if sil_deg[cur] >= 3 {
+                    hit_junction = true;
+                    break;
+                }
+                if sil_deg[cur] != 2 {
+                    break;
+                }
+            }
+            if hit_junction && chain_len < 8.5 {
+                for si in chain_segs {
+                    all_segs[si].is_sil = false;
+                }
+                pruned = true;
+            }
+        }
+    }
+
+    // Pass 3.5: Seal remaining tiny mouth gaps between facing open endpoints across narrow inter-part
+    // assembly slits that Stage 1 (`r_close`) intentionally bridged (so `01_Silhouette` is 100% watertight closed!).
+    {
+        let max_mouth_dist = ((r_close as f64) * 2.5 + 3.0) / scale;
+        let max_mouth_dist_sq = max_mouth_dist * max_mouth_dist;
+        let sil_deg = compute_sil_deg(&all_segs, &seg_nodes);
+        let mut open_nodes: Vec<usize> = (0..n_nodes).filter(|&nid| sil_deg[nid] == 1).collect();
+        let mut paired = vec![false; n_nodes];
+        // Build candidate pairs sorted by shortest Euclidean gap distance
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for i in 0..open_nodes.len() {
+            let u = open_nodes[i];
+            for j in (i + 1)..open_nodes.len() {
+                let v = open_nodes[j];
+                let d2 = (node_pts[u][0] - node_pts[v][0]).powi(2) + (node_pts[u][1] - node_pts[v][1]).powi(2);
+                if d2 > 1e-10 && d2 <= max_mouth_dist_sq {
+                    pairs.push((d2, u, v));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        for (d2, u, v) in pairs {
+            if paired[u] || paired[v] {
+                continue;
+            }
+            let len_cells = d2.sqrt() * scale;
+            let pa = node_pts[u];
+            let pb = node_pts[v];
+            let mx = ((pa[0] + pb[0]) * 0.5 - min_x) * scale + PAD;
+            let my = ((pa[1] + pb[1]) * 0.5 - min_y) * scale + PAD;
+            let new_si = all_segs.len();
+            all_segs.push(SegItem {
+                a: pa,
+                b: pb,
+                origin_smooth: false,
+                is_sil: true,
+                len_cells,
+                mid_dist_ext: dist_ext_at(mx, my),
+                color: None,
+            });
+            seg_nodes.push((u, v));
+            adj[u].push((v, new_si));
+            adj[v].push((u, new_si));
+            paired[u] = true;
+            paired[v] = true;
+        }
+        // Any single remaining open endpoint sitting within `max_mouth_dist` of another silhouette vertex (T-corner)
+        open_nodes.retain(|&nid| !paired[nid]);
+        for u in open_nodes {
+            let mut best: Option<(f64, usize)> = None;
+            let mut self_adj = vec![false; n_nodes];
+            self_adj[u] = true;
+            for &(nb, si) in &adj[u] {
+                if all_segs[si].is_sil {
+                    self_adj[nb] = true;
+                }
+            }
+            for v in 0..n_nodes {
+                if self_adj[v] || sil_deg[v] < 2 {
+                    continue;
+                }
+                let d2 = (node_pts[u][0] - node_pts[v][0]).powi(2) + (node_pts[u][1] - node_pts[v][1]).powi(2);
+                if d2 > 1e-10 && d2 <= max_mouth_dist_sq {
+                    if best.map_or(true, |(bd, _)| d2 < bd) {
+                        best = Some((d2, v));
+                    }
+                }
+            }
+            if let Some((d2, v)) = best {
+                let pa = node_pts[u];
+                let pb = node_pts[v];
+                let new_si = all_segs.len();
+                all_segs.push(SegItem {
+                    a: pa,
+                    b: pb,
+                    origin_smooth: false,
+                    is_sil: true,
+                    len_cells: d2.sqrt() * scale,
+                    mid_dist_ext: 0,
+                    color: None,
+                });
+                seg_nodes.push((u, v));
+                adj[u].push((v, new_si));
+                adj[v].push((u, new_si));
+            }
+        }
+    }
+
+    // Pass 4: Extract TRUE single closed outer boundary loop(s) via planar outer-face walk!
+    // Deduplicate silhouette edges, split any 2D X-crossings or T-junctions so the silhouette
+    // graph is strictly planar, then walk the unbounded outer face clockwise (keeping exterior
+    // sky on the left). Every disconnected island becomes EXACTLY ONE closed vector loop
+    // (`pts.first() == pts.last()`), while any redundant internal chords return to `sharp`/`smooth`.
+    let extract_closed_outer_loops = |segs: &mut [SegItem], sn: &[(usize, usize)]| -> Vec<Vec<Pt2>> {
+        // 1. Collect unique undirected silhouette segments
+        let mut sil_raw: Vec<(Pt2, Pt2)> = Vec::new();
+        let mut seen_pair: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut redundant_indices: Vec<usize> = Vec::new();
+        for (si, s) in segs.iter().enumerate() {
+            if !s.is_sil {
+                continue;
+            }
+            let (u, v) = sn[si];
+            if u == v || (s.a[0] - s.b[0]).hypot(s.a[1] - s.b[1]) < 1e-6 {
+                redundant_indices.push(si);
+                continue;
+            }
+            let key = if u < v { (u, v) } else { (v, u) };
+            if seen_pair.contains_key(&key) {
+                redundant_indices.push(si);
+            } else {
+                seen_pair.insert(key, si);
+                sil_raw.push((node_pts[u], node_pts[v]));
+            }
+        }
+        for si in redundant_indices {
+            segs[si].is_sil = false;
+        }
+        if sil_raw.is_empty() {
+            return Vec::new();
+        }
+
+        // 2. Planarize `sil_raw`: split at any strict 2D segment-segment intersection or near-touching T-junction
+        let k = sil_raw.len();
+        let mut split_ts: Vec<Vec<f64>> = vec![Vec::new(); k];
+        let mut bboxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(k);
+        let t_tol = (3.2 / scale).max(1e-6);
+        let t_tol_sq = t_tol * t_tol;
+        for &(a, b) in &sil_raw {
+            bboxes.push((a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1])));
+        }
+        for i in 0..k {
+            let (a0, a1) = sil_raw[i];
+            let (ax0, ax1, ay0, ay1) = bboxes[i];
+            let adx = a1[0] - a0[0];
+            let ady = a1[1] - a0[1];
+            let al2 = adx * adx + ady * ady;
+            for j in (i + 1)..k {
+                let (bx0, bx1, by0, by1) = bboxes[j];
+                if ax1 + t_tol < bx0 || bx1 + t_tol < ax0 || ay1 + t_tol < by0 || by1 + t_tol < ay0 {
+                    continue;
+                }
+                let (b0, b1) = sil_raw[j];
+                let bdx = b1[0] - b0[0];
+                let bdy = b1[1] - b0[1];
+                let denom = adx * bdy - ady * bdx;
+                if denom.abs() > 1e-9 {
+                    let rx = b0[0] - a0[0];
+                    let ry = b0[1] - a0[1];
+                    let t = (rx * bdy - ry * bdx) / denom;
+                    let u = (rx * ady - ry * adx) / denom;
+                    if t > 1e-4 && t < 1.0 - 1e-4 && u > 1e-4 && u < 1.0 - 1e-4 {
+                        split_ts[i].push(t);
+                        split_ts[j].push(u);
+                    }
+                }
+                // Check T-junctions: endpoints of j onto interior of i, and endpoints of i onto interior of j
+                if al2 > 1e-10 {
+                    for &ep in &[b0, b1] {
+                        let t = ((ep[0] - a0[0]) * adx + (ep[1] - a0[1]) * ady) / al2;
+                        if t > 1e-3 && t < 1.0 - 1e-3 {
+                            let px = a0[0] + adx * t - ep[0];
+                            let py = a0[1] + ady * t - ep[1];
+                            if px * px + py * py <= t_tol_sq {
+                                split_ts[i].push(t);
+                            }
+                        }
+                    }
+                }
+                let bl2 = bdx * bdx + bdy * bdy;
+                if bl2 > 1e-10 {
+                    for &ep in &[a0, a1] {
+                        let u = ((ep[0] - b0[0]) * bdx + (ep[1] - b0[1]) * bdy) / bl2;
+                        if u > 1e-3 && u < 1.0 - 1e-3 {
+                            let px = b0[0] + bdx * u - ep[0];
+                            let py = b0[1] + bdy * u - ep[1];
+                            if px * px + py * py <= t_tol_sq {
+                                split_ts[j].push(u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rebuild planarized vertex + undirected edge graph (using p_tol >= snap_tol so connected vertices stay joined!)
+        let mut p_pts: Vec<Pt2> = Vec::new();
+        let mut p_buckets: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        let p_tol = (2.2 / scale).max(1e-6);
+        let p_tol_sq = p_tol * p_tol;
+        let mut get_pnode = |p: Pt2| -> usize {
+            let bx = (p[0] / p_tol).floor() as i64;
+            let by = (p[1] / p_tol).floor() as i64;
+            let mut best: Option<(usize, f64)> = None;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(list) = p_buckets.get(&(bx + dx, by + dy)) {
+                        for &nid in list {
+                            let q = p_pts[nid];
+                            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+                            if d2 <= p_tol_sq && best.map_or(true, |(_, bd)| d2 < bd) {
+                                best = Some((nid, d2));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((nid, _)) = best {
+                return nid;
+            }
+            let nid = p_pts.len();
+            p_pts.push(p);
+            p_buckets.entry((bx, by)).or_default().push(nid);
+            nid
+        };
+
+        let mut p_adj: Vec<Vec<usize>> = Vec::new();
+        let mut p_edge_set: HashSet<(usize, usize)> = HashSet::new();
+        for i in 0..k {
+            let (a, b) = sil_raw[i];
+            let mut ts = std::mem::take(&mut split_ts[i]);
+            ts.push(0.0);
+            ts.push(1.0);
+            ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Equal));
+            let mut prev_t = ts[0];
+            let mut prev_n = get_pnode(a);
+            for &t in &ts[1..] {
+                if t - prev_t < 1e-4 {
+                    continue;
+                }
+                let pt = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                let cur_n = get_pnode(pt);
+                let needed = prev_n.max(cur_n) + 1;
+                if p_adj.len() < needed {
+                    p_adj.resize_with(needed, Vec::new);
+                }
+                if prev_n != cur_n {
+                    let ek = if prev_n < cur_n { (prev_n, cur_n) } else { (cur_n, prev_n) };
+                    if p_edge_set.insert(ek) {
+                        p_adj[prev_n].push(cur_n);
+                        p_adj[cur_n].push(prev_n);
+                    }
+                }
+                prev_t = t;
+                prev_n = cur_n;
+            }
+        }
+        drop(get_pnode);
+
+        let pn = p_pts.len();
+        if p_adj.len() < pn {
+            p_adj.resize_with(pn, Vec::new);
+        }
+
+        // Before trimming whiskers, close any remaining sub-gap open endpoints in `p_adj`
+        // so the outer perimeter is strictly closed into a 2-connected cycle!
+        let max_close_dist = ((r_close as f64) * 3.2 + 8.0) / scale;
+        let max_close_dist_sq = max_close_dist * max_close_dist;
+        for _pass in 0..3 {
+            let open_u: Vec<usize> = (0..pn).filter(|&u| p_adj[u].len() == 1).collect();
+            if open_u.is_empty() {
+                break;
+            }
+            let mut closed_any = false;
+            // 1) Prefer pairing open deg-1 endpoints with each other (shortest first)
+            let mut pair_cands: Vec<(f64, usize, usize)> = Vec::new();
+            for i in 0..open_u.len() {
+                let u = open_u[i];
+                for j in (i + 1)..open_u.len() {
+                    let v = open_u[j];
+                    let ek = if u < v { (u, v) } else { (v, u) };
+                    if p_edge_set.contains(&ek) {
+                        continue;
+                    }
+                    let d2 = (p_pts[u][0] - p_pts[v][0]).powi(2) + (p_pts[u][1] - p_pts[v][1]).powi(2);
+                    if d2 > 1e-10 && d2 <= max_close_dist_sq {
+                        pair_cands.push((d2, u, v));
+                    }
+                }
+            }
+            pair_cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+            for (_, u, v) in pair_cands {
+                if p_adj[u].len() != 1 || p_adj[v].len() != 1 {
+                    continue;
+                }
+                let ek = if u < v { (u, v) } else { (v, u) };
+                if p_edge_set.insert(ek) {
+                    p_adj[u].push(v);
+                    p_adj[v].push(u);
+                    closed_any = true;
+                }
+            }
+            // 2) Any remaining deg-1 endpoint near an existing deg>=2 silhouette node (not within 2 hops)
+            for u in open_u {
+                if p_adj[u].len() != 1 {
+                    continue;
+                }
+                let nb1 = p_adj[u][0];
+                let mut best: Option<(f64, usize)> = None;
+                for v in 0..pn {
+                    if v == u || v == nb1 || p_adj[v].len() < 2 {
+                        continue;
+                    }
+                    if p_adj[nb1].contains(&v) {
+                        continue;
+                    }
+                    let d2 = (p_pts[u][0] - p_pts[v][0]).powi(2) + (p_pts[u][1] - p_pts[v][1]).powi(2);
+                    if d2 > 1e-10 && d2 <= max_close_dist_sq {
+                        if best.map_or(true, |(bd, _)| d2 < bd) {
+                            best = Some((d2, v));
+                        }
+                    }
+                }
+                if let Some((_, v)) = best {
+                    let ek = if u < v { (u, v) } else { (v, u) };
+                    if p_edge_set.insert(ek) {
+                        p_adj[u].push(v);
+                        p_adj[v].push(u);
+                        closed_any = true;
+                    }
+                }
+            }
+            if !closed_any {
+                break;
+            }
+        }
+
+        // Iteratively trim only true dead-end whiskers (deg <= 1) after closure
+        let mut active_node = vec![true; pn];
+        loop {
+            let mut trimmed = false;
+            for u in 0..pn {
+                if !active_node[u] {
+                    continue;
+                }
+                p_adj[u].retain(|&v| active_node[v]);
+                if p_adj[u].len() <= 1 {
+                    active_node[u] = false;
+                    trimmed = true;
+                }
+            }
+            if !trimmed {
+                break;
+            }
+        }
+
+        // Exact world area of the whole-model solid silhouette (`!ext`) to validate cycle completeness
+        let solid_cells = ext.iter().filter(|&&v| v == 0).count() as f64;
+        let expected_solid_area = solid_cells / (scale * scale);
+        let shoelace_area = |pts: &[Pt2]| -> f64 {
+            let mut acc = 0.0_f64;
+            for w in pts.windows(2) {
+                acc += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+            }
+            acc.abs() * 0.5
+        };
+
+        // Find connected components of the remaining closed-cycle core and trace each component's
+        // exact clockwise unbounded outer face loop!
+        let mut comp_vis = vec![false; pn];
+        let mut loops: Vec<Vec<Pt2>> = Vec::new();
+        let tau = std::f64::consts::TAU;
+        let min_comp_span = span_x.max(span_y) * 0.015;
+
+        for seed in 0..pn {
+            if !active_node[seed] || comp_vis[seed] || p_adj[seed].len() < 2 {
+                continue;
+            }
+            let mut comp_nodes: Vec<usize> = Vec::new();
+            let mut stack = vec![seed];
+            comp_vis[seed] = true;
+            let mut cmin_x = f64::INFINITY;
+            let mut cmax_x = f64::NEG_INFINITY;
+            let mut cmin_y = f64::INFINITY;
+            let mut cmax_y = f64::NEG_INFINITY;
+            while let Some(u) = stack.pop() {
+                comp_nodes.push(u);
+                let pt = p_pts[u];
+                cmin_x = cmin_x.min(pt[0]);
+                cmax_x = cmax_x.max(pt[0]);
+                cmin_y = cmin_y.min(pt[1]);
+                cmax_y = cmax_y.max(pt[1]);
+                for &v in &p_adj[u] {
+                    if active_node[v] && !comp_vis[v] {
+                        comp_vis[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            if (cmax_x - cmin_x).max(cmax_y - cmin_y) < min_comp_span {
+                continue;
+            }
+
+            // Extreme leftmost (tie-break: lowest y) vertex is GUARANTEED on the unbounded outer face
+            let v0 = *comp_nodes
+                .iter()
+                .min_by(|&&a, &&b| {
+                    p_pts[a][0]
+                        .partial_cmp(&p_pts[b][0])
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| p_pts[a][1].partial_cmp(&p_pts[b][1]).unwrap_or(Ordering::Equal))
+                })
+                .unwrap();
+
+            // First clockwise half-edge from leftmost vertex v0: maximum angle in [-PI/2, +PI/2] (going upward!)
+            let p0 = p_pts[v0];
+            let Some(&v1) = p_adj[v0].iter().max_by(|&&a, &&b| {
+                let ang_a = (p_pts[a][1] - p0[1]).atan2(p_pts[a][0] - p0[0]);
+                let ang_b = (p_pts[b][1] - p0[1]).atan2(p_pts[b][0] - p0[0]);
+                ang_a.partial_cmp(&ang_b).unwrap_or(Ordering::Equal)
+            }) else {
+                continue;
+            };
+
+            let mut cycle_nodes: Vec<usize> = vec![v0, v1];
+            let mut prev = v0;
+            let mut cur = v1;
+            let max_walk = (comp_nodes.len() * 6 + 64).max(256);
+            let mut visited_dir: HashSet<(usize, usize)> = HashSet::new();
+            visited_dir.insert((v0, v1));
+
+            for _ in 0..max_walk {
+                let pc = p_pts[cur];
+                let pp = p_pts[prev];
+                let back_ang = (pp[1] - pc[1]).atan2(pp[0] - pc[0]);
+                // Clockwise walk (exterior sky on left): pick neighbor with SMALLEST clockwise sweep from `back_ang`
+                let mut best_nb: Option<(usize, f64)> = None;
+                for &nb in &p_adj[cur] {
+                    if nb == prev && p_adj[cur].len() > 1 {
+                        continue;
+                    }
+                    let pn_pt = p_pts[nb];
+                    let out_ang = (pn_pt[1] - pc[1]).atan2(pn_pt[0] - pc[0]);
+                    let mut cw_delta = (back_ang - out_ang).rem_euclid(tau);
+                    if cw_delta < 1e-9 {
+                        cw_delta = tau;
+                    }
+                    if best_nb.map_or(true, |(_, bd)| cw_delta < bd) {
+                        best_nb = Some((nb, cw_delta));
+                    }
+                }
+                let Some((next, _)) = best_nb else { break };
+                if cur == v0 && next == v1 {
+                    break;
+                }
+                if !visited_dir.insert((cur, next)) {
+                    break;
+                }
+                cycle_nodes.push(next);
+                prev = cur;
+                cur = next;
+            }
+
+            // Strip any back-and-forth hairpin spikes (A -> B -> A) from the closed vertex ring
+            let mut ring: Vec<usize> = Vec::with_capacity(cycle_nodes.len());
+            for nid in cycle_nodes {
+                if ring.len() >= 2 && ring[ring.len() - 2] == nid {
+                    ring.pop();
+                } else {
+                    ring.push(nid);
+                }
+            }
+            if ring.len() >= 2 && *ring.last().unwrap() == ring[0] {
+                ring.pop();
+            }
+            if ring.len() >= 3 {
+                let mut raw_pts: Vec<Pt2> = ring.iter().map(|&nid| p_pts[nid]).collect();
+                raw_pts.push(raw_pts[0]);
+                let mut clean = collapse_collinear_run(&raw_pts);
+                if clean.len() >= 4 {
+                    let first = clean[0];
+                    if let Some(last) = clean.last_mut() {
+                        *last = first;
+                    }
+                    if shoelace_area(&clean) > expected_solid_area * 0.002 {
+                        loops.push(clean);
+                    }
+                }
+            }
+        }
+
+        // Sanity verify total enclosed loop area against `!ext` solid area; if a wild 3D modeling gap caused
+        // the vector graph to lose > 25% of the silhouette area, trace the exact watertight `!ext` boundary!
+        let total_loop_area: f64 = loops.iter().map(|l| shoelace_area(l)).sum();
+        if total_loop_area >= expected_solid_area * 0.72 && !loops.is_empty() {
+            return loops;
+        }
+
+        // Exact Marching-Contour boundary trace of `!ext` (guaranteed 100% closed, positive area, zero leaks)
+        // Collect directed grid boundary edges keeping `ext == 1` on the left (clockwise around `!ext`)
+        let mut g_next: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+        for y in 1..(gh - 1) {
+            let row = y * gw;
+            for x in 1..(gw - 1) {
+                if ext[row + x] != 0 {
+                    continue; // solid pixel has ext == 0
+                }
+                // Top edge (x, y) -> (x+1, y) if (x, y-1) is exterior sky
+                if ext[row - gw + x] != 0 {
+                    g_next.entry((x, y)).or_default().push((x + 1, y));
+                }
+                // Right edge (x+1, y) -> (x+1, y+1) if (x+1, y) is exterior sky
+                if ext[row + x + 1] != 0 {
+                    g_next.entry((x + 1, y)).or_default().push((x + 1, y + 1));
+                }
+                // Bottom edge (x+1, y+1) -> (x, y+1) if (x, y+1) is exterior sky
+                if ext[row + gw + x] != 0 {
+                    g_next.entry((x + 1, y + 1)).or_default().push((x, y + 1));
+                }
+                // Left edge (x, y+1) -> (x, y) if (x-1, y) is exterior sky
+                if ext[row + x - 1] != 0 {
+                    g_next.entry((x, y + 1)).or_default().push((x, y));
+                }
+            }
+        }
+        let mut mask_loops: Vec<Vec<Pt2>> = Vec::new();
+        let all_starts: Vec<(usize, usize)> = g_next.keys().copied().collect();
+        for st in all_starts {
+            loop {
+                let next_opt = g_next.get_mut(&st).and_then(|v| v.pop());
+                let Some(mut cur) = next_opt else { break };
+                let mut gpts: Vec<Pt2> = vec![
+                    [min_x + (st.0 as f64 - PAD) / scale, min_y + (st.1 as f64 - PAD) / scale],
+                    [min_x + (cur.0 as f64 - PAD) / scale, min_y + (cur.1 as f64 - PAD) / scale],
+                ];
+                let mut guard = 0usize;
+                while cur != st && guard < total_cells {
+                    guard += 1;
+                    let nxt = g_next.get_mut(&cur).and_then(|v| v.pop());
+                    let Some(npt) = nxt else { break };
+                    gpts.push([
+                        min_x + (npt.0 as f64 - PAD) / scale,
+                        min_y + (npt.1 as f64 - PAD) / scale,
+                    ]);
+                    cur = npt;
+                }
+                if cur == st && gpts.len() >= 8 {
+                    let simp = rdp_simplify(&gpts, 0.9 / scale);
+                    if simp.len() >= 4 && shoelace_area(&simp) > expected_solid_area * 0.005 {
+                        let mut closed = simp;
+                        let first = closed[0];
+                        if let Some(last) = closed.last_mut() {
+                            *last = first;
+                        }
+                        mask_loops.push(closed);
+                    }
+                }
+            }
+        }
+        if !mask_loops.is_empty() {
+            mask_loops
+        } else {
+            loops
+        }
+    };
+
+    let closed_loops = extract_closed_outer_loops(&mut all_segs, &seg_nodes);
+
+    // Stitch contiguous internal segments cleanly back into minimal polylines while preserving per-body Plasticity colors
+    let stitch_layer = |want_sil: bool, want_smooth: bool| -> (Vec<Vec<Pt2>>, Vec<Option<[u8; 3]>>) {
+        let mut used = vec![false; all_segs.len()];
+        let mut bucket_adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_nodes];
+        for (si, s) in all_segs.iter().enumerate() {
+            let matches = if want_sil {
+                s.is_sil
+            } else {
+                !s.is_sil && s.origin_smooth == want_smooth
+            };
+            if matches {
+                let (u, v) = seg_nodes[si];
+                if u != v {
+                    bucket_adj[u].push((v, si));
+                    bucket_adj[v].push((u, si));
+                }
+            } else {
+                used[si] = true;
+            }
+        }
+
+        let mut out: Vec<Vec<Pt2>> = Vec::new();
+        let mut out_cols: Vec<Option<[u8; 3]>> = Vec::new();
+        let mut starts: Vec<usize> = (0..n_nodes)
+            .filter(|&n| !bucket_adj[n].is_empty() && bucket_adj[n].len() != 2)
+            .collect();
+        for n in 0..n_nodes {
+            if bucket_adj[n].len() == 2 {
+                starts.push(n);
+            }
+        }
+
+        for start_node in starts {
+            for idx_in_adj in 0..bucket_adj[start_node].len() {
+                let (first_nb, first_si) = bucket_adj[start_node][idx_in_adj];
+                if used[first_si] {
+                    continue;
+                }
+                used[first_si] = true;
+                let s0 = &all_segs[first_si];
+                let chain_col = s0.color;
+                let (u0, _) = seg_nodes[first_si];
+                let mut pts = if u0 == start_node {
+                    vec![s0.a, s0.b]
+                } else {
+                    vec![s0.b, s0.a]
+                };
+                let mut cur = first_nb;
+                while cur != start_node {
+                    if bucket_adj[cur].len() > 2 {
+                        break;
+                    }
+                    let next_opt = bucket_adj[cur]
+                        .iter()
+                        .copied()
+                        .find(|&(_, si)| !used[si] && (want_sil || all_segs[si].color == chain_col));
+                    let Some((nb, si)) = next_opt else { break };
+                    used[si] = true;
+                    let s = &all_segs[si];
+                    let (su, _) = seg_nodes[si];
+                    let next_pt = if su == cur { s.b } else { s.a };
+                    pts.push(next_pt);
+                    cur = nb;
+                }
+                let clean = collapse_collinear_run(&pts);
+                if clean.len() >= 2 {
+                    out.push(clean);
+                    out_cols.push(chain_col);
+                }
+            }
+        }
+        (out, out_cols)
+    };
+
+    if !closed_loops.is_empty() {
+        direct_sil.extend(closed_loops);
+    } else {
+        // Fallback only for open 2D wire sketches that have no closed region at all
+        let (sil_stitched, _) = stitch_layer(true, false);
+        direct_sil.extend(sil_stitched);
+    }
+    let (sharp_stitched, sharp_stitched_cols) = stitch_layer(false, false);
+    let (smooth_stitched, smooth_stitched_cols) = stitch_layer(false, true);
+    direct_sharp.extend(sharp_stitched);
+    direct_sharp_cols.extend(sharp_stitched_cols);
+    direct_smooth.extend(smooth_stitched);
+    direct_smooth_cols.extend(smooth_stitched_cols);
+
+    layers.silhouette_colors = vec![None; direct_sil.len()];
+    layers.silhouette = direct_sil;
+    layers.sharp = direct_sharp;
+    layers.sharp_colors = direct_sharp_cols;
+    layers.smooth = direct_smooth;
+    layers.smooth_colors = direct_smooth_cols;
+}
+
+/// Upgrade any cached or newly loaded snapshot to whole-model outermost silhouette classification.
+pub fn upgrade_snapshot_outer_silhouette(snap: &mut LineArtSnapshot) -> bool {
+    if snap.id.starts_with("sheet_") {
+        return false;
+    }
+    let already_v4 = snap
+        .raw_native_svg
+        .as_deref()
+        .map_or(false, |s| s.contains("<!-- PLASTILINE_OUTER_V4 -->"));
+    if already_v4 {
+        return false;
+    }
+    if !snap.sub_views.is_empty() {
+        let mut combined = LineLayers {
+            silhouette: Vec::new(),
+            sharp: Vec::new(),
+            smooth: Vec::new(),
+            hidden: snap.layers.hidden.clone(),
+            silhouette_colors: Vec::new(),
+            sharp_colors: Vec::new(),
+            smooth_colors: Vec::new(),
+            hidden_colors: snap.layers.hidden_colors.clone(),
+        };
+        for sv in &mut snap.sub_views {
+            reclassify_whole_model_outer_silhouette(&mut sv.layers);
+            combined.silhouette.extend(sv.layers.silhouette.iter().cloned());
+            combined.sharp.extend(sv.layers.sharp.iter().cloned());
+            combined.smooth.extend(sv.layers.smooth.iter().cloned());
+            combined.silhouette_colors.extend(sv.layers.silhouette_colors.iter().copied());
+            combined.sharp_colors.extend(sv.layers.sharp_colors.iter().copied());
+            combined.smooth_colors.extend(sv.layers.smooth_colors.iter().copied());
+        }
+        snap.layers = combined;
+    } else {
+        reclassify_whole_model_outer_silhouette(&mut snap.layers);
+    }
+    // If raw_native_svg was generated by older HLR without shaded raster overlays, drop stale SVG
+    // so SVG export uses the clean whole-model outermost silhouette layers too.
+    if snap.shaded_overlays.is_empty() {
+        if let Some(ref raw) = snap.raw_native_svg {
+            if !raw.contains("00_Shaded_Background") && !raw.contains("00_Sheet_Frame") {
+                snap.raw_native_svg = None;
+            }
+        }
+    }
+    true
 }
 
 pub struct LayerVisibility {
@@ -477,6 +2074,10 @@ pub fn map_to_canvas(
         sharp: map_group(&layers.sharp),
         smooth: map_group(&layers.smooth),
         hidden: map_group(&layers.hidden),
+        silhouette_colors: layers.silhouette_colors.clone(),
+        sharp_colors: layers.sharp_colors.clone(),
+        smooth_colors: layers.smooth_colors.clone(),
+        hidden_colors: layers.hidden_colors.clone(),
     }
 }
 
@@ -484,7 +2085,7 @@ pub fn map_to_canvas(
 /// - Sharp corners (turning angle > 20°) stay crisp straight `L` segments.
 /// - Smooth curved runs (circles, ellipses, spheres, fillets) are fitted with clamped Catmull-Rom
 ///   cubic Bézier `C` segments, with seamless C1 closure on closed loops.
-fn polyline_to_smooth_svg_path(pts: &[Pt2]) -> String {
+pub fn polyline_to_smooth_svg_path(pts: &[Pt2]) -> String {
     if pts.len() < 2 {
         return String::new();
     }
@@ -603,12 +2204,19 @@ pub fn build_svg(
     weight_scale: f64,
     width: f64,
     height: f64,
+    use_colors: bool,
 ) -> String {
     if let Some(ref raw) = snap.raw_native_svg {
-        if raw.contains("<!-- PLASTILINE_NATIVE_HLR -->") {
+        if raw.contains("<!-- PLASTILINE_NATIVE_HLR -->")
+            && (raw.contains("00_Shaded_Background")
+                || raw.contains("00_Sheet_Frame")
+                || raw.contains("05_Hatching"))
+        {
             return raw.clone();
         }
-        return crate::plasticity_native_svg::build_styled_native_svg(raw, vis, weight_scale);
+        if !raw.contains("<!-- PLASTILINE_NATIVE_HLR -->") {
+            return crate::plasticity_native_svg::build_styled_native_svg(raw, vis, weight_scale);
+        }
     }
     let mapped = map_to_canvas(&snap.layers, width, height, 64.0);
     let mut s = String::new();
@@ -621,14 +2229,15 @@ pub fn build_svg(
         width, height
     ));
 
-    let specs = [
-        ("04_Hidden_Dashed", &mapped.hidden, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75),
-        ("03_Smooth_Tangent", &mapped.smooth, vis.smooth, "#6B7280", 1.0 * weight_scale, None, 0.85),
-        ("02_Sharp_Edges", &mapped.sharp, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0),
-        ("01_Silhouette", &mapped.silhouette, vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0),
+    // Bottom-to-top in SVG / Affinity: 01_Silhouette at the very bottom; 02 & 03 share identical 1.8 stroke & #18181B default
+    let specs: [(&str, &Vec<Vec<Pt2>>, &[Option<[u8; 3]>], bool, &str, f64, Option<&str>, f64, bool); 4] = [
+        ("01_Silhouette", &mapped.silhouette, &[], vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0, false),
+        ("04_Hidden_Dashed", &mapped.hidden, &mapped.hidden_colors, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75, true),
+        ("03_Smooth_Tangent", &mapped.smooth, &mapped.smooth_colors, vis.smooth, "#18181B", 1.8 * weight_scale, None, 1.0, true),
+        ("02_Sharp_Edges", &mapped.sharp, &mapped.sharp_colors, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0, true),
     ];
 
-    for (name, pls, enabled, color, w, dash, op) in specs {
+    for (name, pls, cols, enabled, color, w, dash, op, allow_per_path_col) in specs {
         if !enabled || pls.is_empty() {
             continue;
         }
@@ -644,10 +2253,19 @@ pub fn build_svg(
             "  <g id=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}{}>\n",
             name, color, w, dash_attr, op_attr
         ));
-        for pl in pls {
+        for (idx, pl) in pls.iter().enumerate() {
             let d = polyline_to_smooth_svg_path(pl);
             if !d.is_empty() {
-                s.push_str(&format!("    <path d=\"{}\"/>\n", d));
+                let p_col = if use_colors && allow_per_path_col {
+                    cols.get(idx)
+                        .copied()
+                        .flatten()
+                        .map(|[r, g, b]| format!(" stroke=\"#{:02X}{:02X}{:02X}\"", r, g, b))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                s.push_str(&format!("    <path d=\"{}\"{}/>\n", d, p_col));
             }
         }
         s.push_str("  </g>\n");
@@ -662,9 +2280,10 @@ pub fn build_svg_batch(
     weight_scale: f64,
     width: f64,
     height: f64,
+    use_colors: bool,
 ) -> String {
     if snaps.len() == 1 {
-        return build_svg(&snaps[0], vis, weight_scale, width, height);
+        return build_svg(&snaps[0], vis, weight_scale, width, height, use_colors);
     }
     let n = snaps.len();
     let cols = if n <= 1 { 1 } else if n <= 4 { 2 } else { 3 };
@@ -707,14 +2326,14 @@ pub fn build_svg_batch(
         let safe_id = format!("View_{}_{}", idx + 1, snap.view_mode);
         s.push_str(&format!("  <g id=\"{}\">\n", safe_id));
 
-        let specs = [
-            ("04_Hidden_Dashed", &snap.layers.hidden, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75),
-            ("03_Smooth_Tangent", &snap.layers.smooth, vis.smooth, "#6B7280", 1.0 * weight_scale, None, 0.85),
-            ("02_Sharp_Edges", &snap.layers.sharp, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0),
-            ("01_Silhouette", &snap.layers.silhouette, vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0),
+        let specs: [(&str, &Vec<Vec<Pt2>>, &[Option<[u8; 3]>], bool, &str, f64, Option<&str>, f64, bool); 4] = [
+            ("01_Silhouette", &snap.layers.silhouette, &[], vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0, false),
+            ("04_Hidden_Dashed", &snap.layers.hidden, &snap.layers.hidden_colors, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75, true),
+            ("03_Smooth_Tangent", &snap.layers.smooth, &snap.layers.smooth_colors, vis.smooth, "#18181B", 1.8 * weight_scale, None, 1.0, true),
+            ("02_Sharp_Edges", &snap.layers.sharp, &snap.layers.sharp_colors, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0, true),
         ];
 
-        for (name, pls, enabled, color, w, dash, op) in specs {
+        for (name, pls, pcols, enabled, color, w, dash, op, allow_per_path_col) in specs {
             if !enabled || pls.is_empty() {
                 continue;
             }
@@ -730,14 +2349,24 @@ pub fn build_svg_batch(
                 "    <g id=\"{}_{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}{}>\n",
                 safe_id, name, color, w, dash_attr, op_attr
             ));
-            for pl in pls {
+            for (pidx, pl) in pls.iter().enumerate() {
                 let mapped_pts: Vec<Pt2> = pl
                     .iter()
                     .map(|p| [cx + (p[0] - mx) * scale, cy - (p[1] - my) * scale])
                     .collect();
                 let d = polyline_to_smooth_svg_path(&mapped_pts);
                 if !d.is_empty() {
-                    s.push_str(&format!("      <path d=\"{}\"/>\n", d));
+                    let p_col = if use_colors && allow_per_path_col {
+                        pcols
+                            .get(pidx)
+                            .copied()
+                            .flatten()
+                            .map(|[r, g, b]| format!(" stroke=\"#{:02X}{:02X}{:02X}\"", r, g, b))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    s.push_str(&format!("      <path d=\"{}\"{}/>\n", d, p_col));
                 }
             }
             s.push_str("    </g>\n");
@@ -749,6 +2378,23 @@ pub fn build_svg_batch(
     s
 }
 
+fn encode_affinity_colors(cols: &[Option<[u8; 3]>], len: usize, enabled: bool, use_colors: bool) -> serde_json::Value {
+    if !use_colors || !enabled || cols.is_empty() {
+        return serde_json::Value::Null;
+    }
+    let has_any = cols.iter().take(len).any(|c| c.is_some());
+    if !has_any {
+        return serde_json::Value::Null;
+    }
+    let arr: Vec<serde_json::Value> = (0..len)
+        .map(|i| match cols.get(i).copied().flatten() {
+            Some([r, g, b]) => serde_json::json!([r, g, b, 255]),
+            None => serde_json::Value::Null,
+        })
+        .collect();
+    serde_json::Value::Array(arr)
+}
+
 pub fn build_affinity_js(
     snap: &LineArtSnapshot,
     vis: &LayerVisibility,
@@ -756,6 +2402,7 @@ pub fn build_affinity_js(
     target_w: f64,
     target_h: f64,
     doc_uuid: Option<&str>,
+    use_colors: bool,
 ) -> String {
     let margin = (target_w.min(target_h) * 0.085).max(60.0);
     let empty: Vec<Vec<Pt2>> = Vec::new();
@@ -792,13 +2439,17 @@ pub fn build_affinity_js(
         snap.sub_views
             .iter()
             .map(|sv| {
+                let hid_pls = map_pls(&sv.layers.hidden, vis.hidden);
+                let sm_pls = map_pls(&sv.layers.smooth, vis.smooth);
+                let sh_pls = map_pls(&sv.layers.sharp, vis.sharp);
+                let sil_pls = map_pls(&sv.layers.silhouette, vis.silhouette);
                 serde_json::json!({
                     "viewName": sv.name,
                     "layers": {
-                        "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "polylines": map_pls(&sv.layers.hidden, vis.hidden) },
-                        "smooth": { "name": "03_Smooth_Tangent", "rgba": [107, 114, 128, 255], "weight": 1.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_pls(&sv.layers.smooth, vis.smooth) },
-                        "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_pls(&sv.layers.sharp, vis.sharp) },
-                        "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_pls(&sv.layers.silhouette, vis.silhouette) }
+                        "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "colors": encode_affinity_colors(&sv.layers.hidden_colors, hid_pls.len(), vis.hidden, use_colors), "polylines": hid_pls },
+                        "smooth": { "name": "03_Smooth_Tangent", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&sv.layers.smooth_colors, sm_pls.len(), vis.smooth, use_colors), "polylines": sm_pls },
+                        "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&sv.layers.sharp_colors, sh_pls.len(), vis.sharp, use_colors), "polylines": sh_pls },
+                        "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": sil_pls }
                     }
                 })
             })
@@ -808,10 +2459,10 @@ pub fn build_affinity_js(
         vec![serde_json::json!({
             "viewName": "",
             "layers": {
-                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "polylines": if vis.hidden { &mapped.hidden } else { &empty } },
-                "smooth": { "name": "03_Smooth_Tangent", "rgba": [107, 114, 128, 255], "weight": 1.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": if vis.smooth { &mapped.smooth } else { &empty } },
-                "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "polylines": if vis.sharp { &mapped.sharp } else { &empty } },
-                "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": if vis.silhouette { &mapped.silhouette } else { &empty } }
+                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "colors": encode_affinity_colors(&mapped.hidden_colors, mapped.hidden.len(), vis.hidden, use_colors), "polylines": if vis.hidden { &mapped.hidden } else { &empty } },
+                "smooth": { "name": "03_Smooth_Tangent", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&mapped.smooth_colors, mapped.smooth.len(), vis.smooth, use_colors), "polylines": if vis.smooth { &mapped.smooth } else { &empty } },
+                "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&mapped.sharp_colors, mapped.sharp.len(), vis.sharp, use_colors), "polylines": if vis.sharp { &mapped.sharp } else { &empty } },
+                "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": if vis.silhouette { &mapped.silhouette } else { &empty } }
             }
         })]
     };
@@ -851,8 +2502,6 @@ if (!doc) {{
 
 function addLayerGroup(spec, dpiScale) {{
   if (!spec.polylines || spec.polylines.length === 0) return null;
-  const [r, g, b, a] = spec.rgba;
-  const strokeFill = FillDescriptor.createSolid(RGBA8(r, g, b, a), BlendMode.Normal);
   const styleOpts = {{
     cap: LineCap.Round,
     join: LineJoin.Round,
@@ -869,24 +2518,50 @@ function addLayerGroup(spec, dpiScale) {{
     strokeAlignment: StrokeAlignment.Centre
   }});
 
-  const chunkSize = spec.polylines.length > 350 ? Math.ceil(spec.polylines.length / 60) : 1;
+  // Partition polylines by exact Plasticity stroke color (or default spec.rgba) while keeping identical lineStyle
+  const buckets = new Map();
+  for (let j = 0; j < spec.polylines.length; j++) {{
+    const pl = spec.polylines[j];
+    if (!pl || pl.length < 2) continue;
+    const rgba = (spec.colors && spec.colors[j]) ? spec.colors[j] : spec.rgba;
+    const key = `${{rgba[0]}},${{rgba[1]}},${{rgba[2]}},${{rgba[3]}}`;
+    let b = buckets.get(key);
+    if (!b) {{
+      b = {{ rgba, indices: [] }};
+      buckets.set(key, b);
+    }}
+    b.indices.push(j);
+  }}
+
   const builder = AddChildNodesCommandBuilder.create();
   let nodeCount = 0;
-  for (let start = 0; start < spec.polylines.length; start += chunkSize) {{
-    const poly = PolyCurve.create();
-    const end = Math.min(spec.polylines.length, start + chunkSize);
-    let addedAny = false;
-    for (let j = start; j < end; j++) {{
-      const pl = spec.polylines[j];
-      if (!pl || pl.length < 2) continue;
-      const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
-      for (let i = 1; i < pl.length; i++) cb.lineToXY(pl[i][0], pl[i][1]);
-      poly.addCurve(cb.createCurve());
-      addedAny = true;
-    }}
-    if (addedAny) {{
-      builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
-      nodeCount++;
+  for (const bucket of buckets.values()) {{
+    const [r, g, b, a] = bucket.rgba;
+    const strokeFill = FillDescriptor.createSolid(RGBA8(r, g, b, a), BlendMode.Normal);
+    const idxs = bucket.indices;
+    const chunkSize = idxs.length > 350 ? Math.ceil(idxs.length / 60) : 1;
+    for (let start = 0; start < idxs.length; start += chunkSize) {{
+      const poly = PolyCurve.create();
+      const end = Math.min(idxs.length, start + chunkSize);
+      let addedAny = false;
+      for (let k = start; k < end; k++) {{
+        const pl = spec.polylines[idxs[k]];
+        const isClosed = pl.length >= 4 && Math.hypot(pl[0][0] - pl[pl.length - 1][0], pl[0][1] - pl[pl.length - 1][1]) < 0.75;
+        const endIdx = isClosed ? pl.length - 1 : pl.length;
+        const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
+        for (let i = 1; i < endIdx; i++) cb.lineToXY(pl[i][0], pl[i][1]);
+        if (isClosed) {{
+          if (typeof cb.close === 'function') cb.close();
+          else if (typeof cb.closeCurve === 'function') cb.closeCurve();
+          else cb.lineToXY(pl[0][0], pl[0][1]);
+        }}
+        poly.addCurve(cb.createCurve());
+        addedAny = true;
+      }}
+      if (addedAny) {{
+        builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+        nodeCount++;
+      }}
     }}
   }}
   if (nodeCount === 0) return null;
@@ -906,7 +2581,8 @@ const dpiScale = Math.max(1.0, (doc.widthPixels || CANVAS_W) / 1200);
 const topLevelNodes = [];
 for (const vw of VIEWS) {{
   const layerGroups = [];
-  for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
+  // Bottom-to-top in Affinity Layers panel: 01_Silhouette at the very bottom, then 04, 03, 02 on top
+  for (const key of ['silhouette', 'hidden', 'smooth', 'sharp']) {{
     const g = addLayerGroup(vw.layers[key], dpiScale);
     if (g) layerGroups.push(g);
   }}
@@ -946,9 +2622,10 @@ pub fn build_affinity_batch_js(
     target_w: f64,
     target_h: f64,
     doc_uuid: Option<&str>,
+    use_colors: bool,
 ) -> String {
     if snaps.len() == 1 {
-        return build_affinity_js(&snaps[0], vis, weight_scale, target_w, target_h, doc_uuid);
+        return build_affinity_js(&snaps[0], vis, weight_scale, target_w, target_h, doc_uuid, use_colors);
     }
     let n = snaps.len();
     let cols = if n <= 1 { 1 } else if n <= 4 { 2 } else { 3 };
@@ -999,13 +2676,18 @@ pub fn build_affinity_batch_js(
                 .collect()
         };
 
+        let hid_pls = map_group(&snap.layers.hidden, vis.hidden);
+        let sm_pls = map_group(&snap.layers.smooth, vis.smooth);
+        let sh_pls = map_group(&snap.layers.sharp, vis.sharp);
+        let sil_pls = map_group(&snap.layers.silhouette, vis.silhouette);
+
         items_json.push(serde_json::json!({
             "groupName": format!("Plasticity_{}", snap.name.replace('"', "").replace('\'', "")),
             "layers": {
-                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156,163,175,255], "weight": 1.15 * weight_scale, "dash": [6,5], "polylines": map_group(&snap.layers.hidden, vis.hidden) },
-                "smooth": { "name": "03_Smooth_Tangent", "rgba": [107,114,128,255], "weight": 1.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_group(&snap.layers.smooth, vis.smooth) },
-                "sharp": { "name": "02_Sharp_Edges", "rgba": [24,24,27,255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_group(&snap.layers.sharp, vis.sharp) },
-                "silhouette": { "name": "01_Silhouette", "rgba": [9,9,11,255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "polylines": map_group(&snap.layers.silhouette, vis.silhouette) }
+                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156,163,175,255], "weight": 1.15 * weight_scale, "dash": [6,5], "colors": encode_affinity_colors(&snap.layers.hidden_colors, hid_pls.len(), vis.hidden, use_colors), "polylines": hid_pls },
+                "smooth": { "name": "03_Smooth_Tangent", "rgba": [24,24,27,255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&snap.layers.smooth_colors, sm_pls.len(), vis.smooth, use_colors), "polylines": sm_pls },
+                "sharp": { "name": "02_Sharp_Edges", "rgba": [24,24,27,255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&snap.layers.sharp_colors, sh_pls.len(), vis.sharp, use_colors), "polylines": sh_pls },
+                "silhouette": { "name": "01_Silhouette", "rgba": [9,9,11,255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": sil_pls }
             }
         }));
     }
@@ -1047,11 +2729,10 @@ const viewGroups = [];
 
 for (const item of ITEMS) {{
   const created = [];
-  for (const key of ['hidden', 'smooth', 'sharp', 'silhouette']) {{
+  // Bottom-to-top in Affinity Layers panel: 01_Silhouette at the very bottom, then 04, 03, 02 on top
+  for (const key of ['silhouette', 'hidden', 'smooth', 'sharp']) {{
     const spec = item.layers[key];
     if (!spec.polylines || spec.polylines.length === 0) continue;
-    const [r, g, b, a] = spec.rgba;
-    const strokeFill = FillDescriptor.createSolid(RGBA8(r, g, b, a), BlendMode.Normal);
     const styleOpts = {{
       cap: LineCap.Round,
       join: LineJoin.Round,
@@ -1067,24 +2748,48 @@ for (const item of ITEMS) {{
     const lineStyle = LineStyleDescriptor.create(LineStyle.create(styleOpts), {{
       strokeAlignment: StrokeAlignment.Centre
     }});
-    const chunkSize = spec.polylines.length > 350 ? Math.ceil(spec.polylines.length / 60) : 1;
+    const buckets = new Map();
+    for (let j = 0; j < spec.polylines.length; j++) {{
+      const pl = spec.polylines[j];
+      if (!pl || pl.length < 2) continue;
+      const rgba = (spec.colors && spec.colors[j]) ? spec.colors[j] : spec.rgba;
+      const ckey = `${{rgba[0]}},${{rgba[1]}},${{rgba[2]}},${{rgba[3]}}`;
+      let b = buckets.get(ckey);
+      if (!b) {{
+        b = {{ rgba, indices: [] }};
+        buckets.set(ckey, b);
+      }}
+      b.indices.push(j);
+    }}
     const builder = AddChildNodesCommandBuilder.create();
     let nodeCount = 0;
-    for (let start = 0; start < spec.polylines.length; start += chunkSize) {{
-      const poly = PolyCurve.create();
-      const end = Math.min(spec.polylines.length, start + chunkSize);
-      let addedAny = false;
-      for (let j = start; j < end; j++) {{
-        const pl = spec.polylines[j];
-        if (!pl || pl.length < 2) continue;
-        const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
-        for (let i = 1; i < pl.length; i++) cb.lineToXY(pl[i][0], pl[i][1]);
-        poly.addCurve(cb.createCurve());
-        addedAny = true;
-      }}
-      if (addedAny) {{
-        builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
-        nodeCount++;
+    for (const bucket of buckets.values()) {{
+      const [r, g, b, a] = bucket.rgba;
+      const strokeFill = FillDescriptor.createSolid(RGBA8(r, g, b, a), BlendMode.Normal);
+      const idxs = bucket.indices;
+      const chunkSize = idxs.length > 350 ? Math.ceil(idxs.length / 60) : 1;
+      for (let start = 0; start < idxs.length; start += chunkSize) {{
+        const poly = PolyCurve.create();
+        const end = Math.min(idxs.length, start + chunkSize);
+        let addedAny = false;
+        for (let k = start; k < end; k++) {{
+          const pl = spec.polylines[idxs[k]];
+          const isClosed = pl.length >= 4 && Math.hypot(pl[0][0] - pl[pl.length - 1][0], pl[0][1] - pl[pl.length - 1][1]) < 0.75;
+          const endIdx = isClosed ? pl.length - 1 : pl.length;
+          const cb = CurveBuilder.create().beginXY(pl[0][0], pl[0][1]);
+          for (let i = 1; i < endIdx; i++) cb.lineToXY(pl[i][0], pl[i][1]);
+          if (isClosed) {{
+            if (typeof cb.close === 'function') cb.close();
+            else if (typeof cb.closeCurve === 'function') cb.closeCurve();
+            else cb.lineToXY(pl[0][0], pl[0][1]);
+          }}
+          poly.addCurve(cb.createCurve());
+          addedAny = true;
+        }}
+        if (addedAny) {{
+          builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+          nodeCount++;
+        }}
       }}
     }}
     if (nodeCount === 0) continue;
@@ -1134,10 +2839,20 @@ pub fn storage_path() -> PathBuf {
 
 pub fn load_snapshots() -> Vec<LineArtSnapshot> {
     let p = storage_path();
-    fs::read_to_string(&p)
+    let mut list: Vec<LineArtSnapshot> = fs::read_to_string(&p)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut changed = false;
+    for snap in &mut list {
+        if upgrade_snapshot_outer_silhouette(snap) {
+            changed = true;
+        }
+    }
+    if changed {
+        save_snapshots(&list);
+    }
+    list
 }
 
 pub fn save_snapshots(list: &[LineArtSnapshot]) {
@@ -1182,18 +2897,24 @@ mod tests {
             layers,
         };
         let vis = LayerVisibility::default();
-        let svg = build_svg(&snap, &vis, 1.0, 1600.0, 900.0);
+        let svg = build_svg(&snap, &vis, 1.0, 1600.0, 900.0, false);
         assert!(svg.contains("01_Silhouette"));
         assert!(svg.contains("04_Hidden_Dashed"));
-        let js = build_affinity_js(&snap, &vis, 1.0, 2480.0, 3508.0, None);
+        // Verify 01_Silhouette is at the bottom (appears before 02_Sharp_Edges in SVG)
+        let pos_sil = svg.find("01_Silhouette").unwrap();
+        let pos_sharp = svg.find("02_Sharp_Edges").unwrap();
+        assert!(pos_sil < pos_sharp, "01_Silhouette must be emitted first (bottom layer)");
+
+        let js = build_affinity_js(&snap, &vis, 1.0, 2480.0, 3508.0, None, false);
         assert!(js.contains("PolyCurveNodeDefinition"));
         assert!(js.contains("01_Silhouette"));
+        assert!(js.contains("['silhouette', 'hidden', 'smooth', 'sharp']"));
 
-        let batch_js = build_affinity_batch_js(&[snap.clone(), snap.clone()], &vis, 1.0, 2480.0, 3508.0, None);
+        let batch_js = build_affinity_batch_js(&[snap.clone(), snap.clone()], &vis, 1.0, 2480.0, 3508.0, None, false);
         assert!(batch_js.contains("Plasticity_Batch_LineArt"));
         assert!(batch_js.contains("BATCH_IMPORTED_OK"));
 
-        let batch_svg = build_svg_batch(&[snap.clone(), snap], &vis, 1.0, 1920.0, 1080.0);
+        let batch_svg = build_svg_batch(&[snap.clone(), snap], &vis, 1.0, 1920.0, 1080.0, false);
         assert!(batch_svg.contains("View_1_iso"));
         assert!(batch_svg.contains("View_2_iso"));
 
@@ -1264,6 +2985,185 @@ mod tests {
         assert!(styled.contains("A 50 50 0 0 1 250 150"), "native A arc must be preserved losslessly");
         assert!(!styled.contains("Edge-Hidden-NotSmooth"), "disabled hidden layer should be omitted");
         assert!(styled.contains("stroke-width=\"2.00\""), "stroke-width should scale by weight_scale");
+    }
+
+    #[test]
+    fn test_whole_model_outer_silhouette_excludes_internal_gaps_and_holes() {
+        // Multi-part assembly with outer frame, internal lens circle, and enclosed through-gap between left pod & main body
+        let mut syn = LineLayers {
+            silhouette: vec![
+                vec![[100.0, 100.0], [800.0, 100.0], [800.0, 850.0], [240.0, 850.0], [240.0, 720.0], [80.0, 720.0], [80.0, 350.0], [100.0, 350.0], [100.0, 100.0]],
+                vec![[180.0, 350.0], [240.0, 350.0], [240.0, 680.0], [180.0, 680.0], [180.0, 350.0]],
+                (0..=32).map(|i| {
+                    let a = (i as f64) * std::f64::consts::TAU / 32.0;
+                    [500.0 + 60.0 * a.cos(), 700.0 + 60.0 * a.sin()]
+                }).collect(),
+            ],
+            sharp: vec![
+                vec![[340.0, 260.0], [660.0, 260.0], [660.0, 560.0], [340.0, 560.0], [340.0, 260.0]],
+            ],
+            smooth: vec![
+                vec![[380.0, 300.0], [620.0, 300.0]],
+            ],
+            hidden: vec![],
+            silhouette_colors: vec![None, Some([17, 77, 0]), Some([56, 101, 204])],
+            sharp_colors: vec![Some([17, 77, 0])],
+            smooth_colors: vec![Some([56, 101, 204])],
+            hidden_colors: vec![],
+        };
+        reclassify_whole_model_outer_silhouette(&mut syn);
+        assert_eq!(syn.silhouette.len(), 1, "outermost perimeter must be merged into 1 single closed curve");
+        let p0 = syn.silhouette[0][0];
+        let pn = *syn.silhouette[0].last().unwrap();
+        assert!((p0[0] - pn[0]).hypot(p0[1] - pn[1]) < 1e-6, "single silhouette curve must be exactly closed");
+        let rep = measure_silhouette_continuity(&syn);
+        assert_eq!(rep.open_breaks, 0, "synthetic outer contour must have 0 breaks: {:?}", rep.break_points);
+        assert!(syn.sharp.len() >= 3, "internal enclosed gap and internal lens circle must be grouped with internal sharp edges");
+        assert!(syn.sharp_colors.contains(&Some([17, 77, 0])), "Plasticity sharp material color must survive reclassification");
+        assert!(syn.smooth_colors.contains(&Some([56, 101, 204])), "Plasticity smooth material color must survive reclassification");
+
+        let snap = LineArtSnapshot {
+            id: "test_color".to_string(),
+            name: "ColorTest".to_string(),
+            view_mode: "front".to_string(),
+            created_at: "00:00:00".to_string(),
+            camera: CameraState::default(),
+            bbox_mm: [100.0, 100.0, 100.0],
+            body_count: 2,
+            edge_count: 10,
+            selection_mode: "all".to_string(),
+            raw_native_svg: None,
+            shaded_overlays: Vec::new(),
+            sub_views: Vec::new(),
+            layers: syn,
+        };
+        let vis = LayerVisibility::default();
+        // use_colors = false: 02 & 03 both dark #18181B / [24,24,27,255] with identical 1.8 weight; 01 at bottom
+        let svg_mono = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, false);
+        assert!(svg_mono.find("id=\"01_Silhouette\"").unwrap() < svg_mono.find("id=\"03_Smooth_Tangent\"").unwrap());
+        assert!(svg_mono.find("id=\"03_Smooth_Tangent\"").unwrap() < svg_mono.find("id=\"02_Sharp_Edges\"").unwrap());
+        assert!(svg_mono.contains("id=\"03_Smooth_Tangent\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.80\""));
+        assert!(svg_mono.contains("id=\"02_Sharp_Edges\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.80\""));
+        assert!(!svg_mono.contains("#114D00"), "mono mode must not emit Plasticity colors");
+
+        // use_colors = true: 02 & 03 keep identical 1.8 weight and carry exact Plasticity colors
+        let svg_col = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, true);
+        assert!(svg_col.contains("stroke=\"#114D00\""), "color mode must emit sharp Plasticity color");
+        assert!(svg_col.contains("stroke=\"#3865CC\""), "color mode must emit smooth Plasticity color");
+
+        let js_mono = build_affinity_js(&snap, &vis, 1.0, 1920.0, 1080.0, None, false);
+        assert!(js_mono.contains("['silhouette', 'hidden', 'smooth', 'sharp']"));
+        assert!(!js_mono.contains("[17,77,0,255]"), "mono Affinity JS must not include Plasticity colors");
+
+        let js_col = build_affinity_js(&snap, &vis, 1.0, 1920.0, 1080.0, None, true);
+        assert!(js_col.contains("[17,77,0,255]"), "color Affinity JS must include sharp Plasticity RGBA");
+        assert!(js_col.contains("[56,101,204,255]"), "color Affinity JS must include smooth Plasticity RGBA");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_color_and_affinity_order() {
+        let mut p = crate::plasticity_mcp::PlasticityClient::new();
+        let mut opts = HiddenLineOptions::default();
+        opts.hidden_enabled = false;
+        opts.use_colors = true;
+        let t0 = std::time::Instant::now();
+        let snap = p
+            .capture_native_hidden_lines(&opts, 1)
+            .expect("live capture failed");
+        let ms = t0.elapsed().as_millis();
+
+        let mut sharp_hist: HashMap<String, usize> = HashMap::new();
+        for c in &snap.layers.sharp_colors {
+            let k = c.map(|[r, g, b]| format!("#{:02X}{:02X}{:02X}", r, g, b)).unwrap_or_else(|| "NONE".to_string());
+            *sharp_hist.entry(k).or_insert(0) += 1;
+        }
+        let mut smooth_hist: HashMap<String, usize> = HashMap::new();
+        for c in &snap.layers.smooth_colors {
+            let k = c.map(|[r, g, b]| format!("#{:02X}{:02X}{:02X}", r, g, b)).unwrap_or_else(|| "NONE".to_string());
+            *smooth_hist.entry(k).or_insert(0) += 1;
+        }
+
+        let vis = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false };
+        let svg_mono = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, false);
+        let svg_col = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, true);
+        let js_mono = build_affinity_js(&snap, &vis, 1.0, 1920.0, 1080.0, None, false);
+        let js_col = build_affinity_js(&snap, &vis, 1.0, 1920.0, 1080.0, None, true);
+
+        let pos_sil = svg_mono.find("id=\"01_Silhouette\"").expect("missing 01_Silhouette");
+        let pos_sm = svg_mono.find("id=\"03_Smooth_Tangent\"").unwrap_or(usize::MAX);
+        let pos_sh = svg_mono.find("id=\"02_Sharp_Edges\"").expect("missing 02_Sharp_Edges");
+        assert!(pos_sil < pos_sh, "01_Silhouette must be emitted before 02_Sharp_Edges (bottom layer)");
+        if pos_sm != usize::MAX {
+            assert!(pos_sil < pos_sm && pos_sm < pos_sh, "expected bottom-to-top order 01 < 03 < 02");
+        }
+        assert!(svg_mono.contains("id=\"02_Sharp_Edges\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.80\""));
+        if !snap.layers.smooth.is_empty() {
+            assert!(svg_mono.contains("id=\"03_Smooth_Tangent\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.80\""));
+        }
+        assert!(js_mono.contains("['silhouette', 'hidden', 'smooth', 'sharp']"));
+        assert!(js_col.contains("['silhouette', 'hidden', 'smooth', 'sharp']"));
+
+        let col_paths_mono = svg_mono.matches(" stroke=\"#").count();
+        let col_paths_col = svg_col.matches(" stroke=\"#").count();
+        println!(
+            "LIVE CAPTURE {} ms | sil={} sharp={} smooth={} | sharp_colors={:?} | smooth_colors={:?} | svg_stroke_attrs mono={} col={}",
+            ms,
+            snap.layers.silhouette.len(),
+            snap.layers.sharp.len(),
+            snap.layers.smooth.len(),
+            sharp_hist,
+            smooth_hist,
+            col_paths_mono,
+            col_paths_col
+        );
+
+        if let Ok(out_dir) = std::env::var("PLASTILINE_TEST_OUT") {
+            let dir = PathBuf::from(out_dir);
+            let _ = fs::create_dir_all(&dir);
+            fs::write(dir.join("live_mono.svg"), &svg_mono).unwrap();
+            fs::write(dir.join("live_color.svg"), &svg_col).unwrap();
+            fs::write(dir.join("live_affinity_mono.js"), &js_mono).unwrap();
+            fs::write(dir.join("live_affinity_color.js"), &js_col).unwrap();
+            println!("Wrote verification outputs to {}", dir.display());
+        }
+
+        let aff = crate::affinity_mcp::AffinityClient::new();
+        println!("AFFINITY_MCP_ONLINE={}", aff.is_mcp_online());
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_multiview_silhouette_continuity() {
+        let mut p = crate::plasticity_mcp::PlasticityClient::new();
+        for view in ["front", "top_left", "right", "top_right"] {
+            let mut opts = HiddenLineOptions::default();
+            opts.view_mode = "multi".to_string();
+            opts.selected_views = vec![view.to_string()];
+            opts.hidden_enabled = false;
+            let t0 = std::time::Instant::now();
+            let snap = p
+                .capture_native_hidden_lines(&opts, 1)
+                .expect(&format!("capture {} failed", view));
+            let ms = t0.elapsed().as_millis();
+            let rep = measure_silhouette_continuity(&snap.layers);
+            let closed_loops = snap.layers.silhouette.iter().filter(|pl| {
+                pl.len() >= 4
+                    && (pl[0][0] - pl.last().unwrap()[0]).hypot(pl[0][1] - pl.last().unwrap()[1]) < 1e-4
+            }).count();
+            let svg = build_svg(&snap, &LayerVisibility::default(), 1.0, 1920.0, 1080.0, false);
+            let sil_svg_section = svg.split("id=\"01_Silhouette\"").nth(1).unwrap_or("");
+            let sil_svg_paths = sil_svg_section.split("</g>").next().unwrap_or("");
+            let svg_path_cnt = sil_svg_paths.matches("<path d=\"").count();
+            let svg_z_cnt = sil_svg_paths.matches("Z\"/>").count();
+            println!(
+                "VIEW={:10} | {:5} ms | sil_curves={} (closed={}) | svg_paths={} (Z_closed={}) | OPEN_BREAKS={}",
+                view, ms, snap.layers.silhouette.len(), closed_loops, svg_path_cnt, svg_z_cnt, rep.open_breaks,
+            );
+            assert_eq!(rep.open_breaks, 0, "view {} has open breaks: {:?}", view, rep.break_points);
+            assert!(closed_loops >= 1 && closed_loops == snap.layers.silhouette.len(), "view {} outer silhouette must be closed curves", view);
+            assert_eq!(svg_z_cnt, svg_path_cnt, "view {} SVG silhouette paths must all end with Z", view);
+        }
     }
 
     #[test]
@@ -1358,8 +3258,8 @@ mod tests {
             smooth: true,
             hidden: false,
         };
-        let svg_clean = build_svg(&snap, &vis_no_hidden, 1.0, 1600.0, 900.0);
-        let svg_full = build_svg(&snap, &LayerVisibility::default(), 1.0, 1600.0, 900.0);
+        let svg_clean = build_svg(&snap, &vis_no_hidden, 1.0, 1600.0, 900.0, false);
+        let svg_full = build_svg(&snap, &LayerVisibility::default(), 1.0, 1600.0, 900.0, false);
         let out_clean = PathBuf::from(r"C:\Users\iwang\.gemini\antigravity\scratch\plastiline-rs\screenshots\live_smooth_bezier_v10.svg");
         let out_full = PathBuf::from(r"C:\Users\iwang\.gemini\antigravity\scratch\plastiline-rs\screenshots\live_smooth_bezier_full_v10.svg");
         if let Some(parent) = out_clean.parent() {
@@ -1409,7 +3309,7 @@ mod tests {
         assert!(snap.layers.total_polylines() > 10, "parsed polylines too few");
         let out_svg = PathBuf::from(r"C:\Users\iwang\.gemini\antigravity\scratch\plastiline-rs\screenshots\live_native_hlr_v11.svg");
         let vis_no_hid = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false };
-        let styled = build_svg(&snap, &vis_no_hid, 1.0, 1600.0, 900.0);
+        let styled = build_svg(&snap, &vis_no_hid, 1.0, 1600.0, 900.0, false);
         fs::write(&out_svg, &styled).expect("write native svg failed");
         println!("Wrote styled native SVG ({} B) -> {:?}", styled.len(), out_svg);
     }

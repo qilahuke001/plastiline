@@ -100,6 +100,7 @@ enum WorkerCmd {
         snapshots: Vec<LineArtSnapshot>,
         vis: LayerVisibility,
         weight_scale: f64,
+        use_colors: bool,
     },
 }
 
@@ -213,8 +214,8 @@ impl PlastiLineApp {
                                     let r = plasticity.capture_engineering_sheet(&co, &sheet_standard, snapshot_index);
                                     let _ = evt_tx.send(WorkerEvent::Captured(r));
                                 }
-                                WorkerCmd::ExportAffinity { snapshots, vis, weight_scale } => {
-                                    let r = affinity.export_snapshots(&snapshots, &vis, weight_scale);
+                                WorkerCmd::ExportAffinity { snapshots, vis, weight_scale, use_colors } => {
+                                    let r = affinity.export_snapshots(&snapshots, &vis, weight_scale, use_colors);
                                     let _ = evt_tx.send(WorkerEvent::AffinityExported(r));
                                 }
                                 WorkerCmd::CheckHealth => {
@@ -286,8 +287,9 @@ impl PlastiLineApp {
                                     snapshots,
                                     vis,
                                     weight_scale,
+                                    use_colors,
                                 } => {
-                                    let res = affinity.export_snapshots(&snapshots, &vis, weight_scale);
+                                    let res = affinity.export_snapshots(&snapshots, &vis, weight_scale, use_colors);
                                     let _ = evt_tx.send(WorkerEvent::AffinityExported(res));
                                 }
                                 WorkerCmd::SyncCamera { .. } => {}
@@ -298,8 +300,9 @@ impl PlastiLineApp {
                         snapshots,
                         vis,
                         weight_scale,
+                        use_colors,
                     } => {
-                        let res = affinity.export_snapshots(&snapshots, &vis, weight_scale);
+                        let res = affinity.export_snapshots(&snapshots, &vis, weight_scale, use_colors);
                         let _ = evt_tx.send(WorkerEvent::AffinityExported(res));
                     }
                 }
@@ -679,6 +682,7 @@ impl PlastiLineApp {
                 hidden: self.vis.hidden,
             },
             weight_scale: self.weight_scale as f64,
+            use_colors: self.hlr_opts.use_colors,
         });
     }
 
@@ -701,7 +705,14 @@ impl PlastiLineApp {
         let mut ok_count = 0usize;
         let mut last_name = String::new();
         for snap in &targets {
-            let svg = build_svg(snap, &self.vis, self.weight_scale as f64, 1920.0, 1080.0);
+            let svg = build_svg(
+                snap,
+                &self.vis,
+                self.weight_scale as f64,
+                1920.0,
+                1080.0,
+                self.hlr_opts.use_colors,
+            );
             let file = dir.join(format!("{}.svg", snap.id));
             match std::fs::write(&file, svg) {
                 Ok(_) => {
@@ -2847,78 +2858,74 @@ fn paint_line_layers(
 
     let use_colors = hlr_opts.map(|o| o.use_colors).unwrap_or(true);
     let (col_sil, col_sharp, col_smooth, col_hidden) = if light_bg {
-        if use_colors {
-            (
-                Color32::from_rgb(10, 10, 14),
-                Color32::from_rgb(35, 37, 44),
-                Color32::from_rgb(90, 110, 140),
-                Color32::from_rgb(155, 162, 176),
-            )
-        } else {
-            (
-                Color32::from_rgb(0, 0, 0),
-                Color32::from_rgb(0, 0, 0),
-                Color32::from_rgb(55, 55, 55),
-                Color32::from_rgb(115, 115, 115),
-            )
-        }
-    } else if use_colors {
         (
-            Color32::from_rgb(245, 247, 252),
-            Color32::from_rgb(176, 198, 224),
-            Color32::from_rgb(96, 134, 178),
-            Color32::from_rgb(148, 128, 96),
+            Color32::from_rgb(9, 9, 11),
+            Color32::from_rgb(24, 24, 27),
+            Color32::from_rgb(24, 24, 27),
+            Color32::from_rgb(145, 152, 166),
         )
     } else {
         (
-            Color32::from_rgb(242, 242, 242),
-            Color32::from_rgb(220, 220, 220),
-            Color32::from_rgb(165, 165, 165),
-            Color32::from_rgb(125, 125, 125),
+            Color32::from_rgb(245, 247, 252),
+            Color32::from_rgb(212, 218, 228),
+            Color32::from_rgb(212, 218, 228),
+            Color32::from_rgb(138, 144, 158),
         )
     };
 
     let (w_sil, w_sharp, w_smooth, w_hidden, dash_len, dash_gap) = if let Some(o) = hlr_opts {
+        let w_inner = (o.visible_stroke * 2.4).clamp(0.4, 12.0);
         (
             (o.silhouette_stroke * 3.2).clamp(0.4, 14.0),
-            (o.visible_stroke * 2.4).clamp(0.4, 12.0),
-            (o.smooth_stroke * 2.4).clamp(0.4, 10.0),
+            w_inner,
+            w_inner,
             (o.hidden_stroke * 2.4).clamp(0.4, 10.0),
             (o.dash_length * 2.0).clamp(1.5, 48.0),
             (o.dash_gap * 2.0).clamp(1.0, 48.0),
         )
     } else {
+        let w_inner = (1.6 * weight_scale).max(1.0);
         (
             (2.6 * weight_scale).max(1.4),
-            (1.6 * weight_scale).max(1.0),
-            (1.0 * weight_scale).max(0.7),
+            w_inner,
+            w_inner,
             (1.0 * weight_scale).max(0.7),
             6.0,
             5.0,
         )
     };
 
+    let pick_col = |cols: &[Option<[u8; 3]>], idx: usize, fallback: Color32| -> Color32 {
+        if use_colors {
+            if let Some([r, g, b]) = cols.get(idx).copied().flatten() {
+                return Color32::from_rgb(r, g, b);
+            }
+        }
+        fallback
+    };
+
+    // Bottom-to-top draw order matching Affinity: 01_Silhouette at bottom, then 04, 03, 02 on top
+    if vis.silhouette {
+        let stroke = Stroke::new(w_sil, col_sil);
+        for pl in &mapped.silhouette {
+            draw_solid_polyline(painter, pl, ox, oy, stroke);
+        }
+    }
     if vis.hidden {
-        let stroke = Stroke::new(w_hidden, col_hidden);
-        for pl in &mapped.hidden {
+        for (idx, pl) in mapped.hidden.iter().enumerate() {
+            let stroke = Stroke::new(w_hidden, pick_col(&mapped.hidden_colors, idx, col_hidden));
             draw_dashed_polyline(painter, pl, ox, oy, stroke, dash_len, dash_gap);
         }
     }
     if vis.smooth {
-        let stroke = Stroke::new(w_smooth, col_smooth);
-        for pl in &mapped.smooth {
+        for (idx, pl) in mapped.smooth.iter().enumerate() {
+            let stroke = Stroke::new(w_smooth, pick_col(&mapped.smooth_colors, idx, col_smooth));
             draw_solid_polyline(painter, pl, ox, oy, stroke);
         }
     }
     if vis.sharp {
-        let stroke = Stroke::new(w_sharp, col_sharp);
-        for pl in &mapped.sharp {
-            draw_solid_polyline(painter, pl, ox, oy, stroke);
-        }
-    }
-    if vis.silhouette {
-        let stroke = Stroke::new(w_sil, col_sil);
-        for pl in &mapped.silhouette {
+        for (idx, pl) in mapped.sharp.iter().enumerate() {
+            let stroke = Stroke::new(w_sharp, pick_col(&mapped.sharp_colors, idx, col_sharp));
             draw_solid_polyline(painter, pl, ox, oy, stroke);
         }
     }
