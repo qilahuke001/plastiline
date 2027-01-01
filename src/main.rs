@@ -3046,6 +3046,24 @@ fn apply_ui_theme(ctx: &egui::Context, light: bool) {
     ctx.set_visuals(visuals);
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon_256.png");
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes.as_slice()));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some(egui::IconData {
+        rgba: buf,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 fn main() {
     let log_path = std::env::temp_dir().join("plastiline_boot.log");
     let _ = std::fs::write(&log_path, "main() start\n");
@@ -3053,15 +3071,19 @@ fn main() {
         let p = std::env::temp_dir().join("plastiline_crash.log");
         let _ = std::fs::write(&p, format!("PANIC: {}\n", info));
     }));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("PLASTILINE — Plasticity → Affinity 线稿工作台")
+        .with_inner_size([1160.0, 740.0])
+        .with_min_inner_size([560.0, 380.0])
+        .with_resizable(true)
+        .with_position([160.0, 120.0])
+        .with_decorations(false)
+        .with_transparent(false);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("PLASTILINE — Plasticity → Affinity 线稿工作台")
-            .with_inner_size([1160.0, 740.0])
-            .with_min_inner_size([560.0, 380.0])
-            .with_resizable(true)
-            .with_position([160.0, 120.0])
-            .with_decorations(false)
-            .with_transparent(false),
+        viewport,
         ..Default::default()
     };
     let res = eframe::run_native(
