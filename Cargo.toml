@@ -1,6 +1,6 @@
 [package]
 name = "plastiline"
-version = "2.0.3"
+version = "2.1.0"
 edition = "2021"
 description = "Plasticity 27.1 -> Affinity 4-Layer Vector Line Art Studio with Camera Sync"
 

@@ -36,12 +36,22 @@
    - **2D 工程图幅文字与标题栏完整导入 Affinity（v2.0.1 修复）**：导出 `ISO A3 / A4`、`ANSI B / A` 四视图工程图幅到 Affinity 时，自动保留完整的 `00_Sheet_Frame` 图框、分区标号（`1–6` / `A–D`）、视图名称比例与右下角标题栏可编辑文字，并同步支持 `01_Silhouette` 置底、`02/03` 统一线宽与 Plasticity 材质色开关。
    - **Plasticity 独显模式（Isolate）自动识别 & 未确认操作安全倒计时等待（v2.0.2 新增）**：在 Plasticity 中开启独显（`.`）且未选中物体时，自动只为屏幕上独显的模型生成线稿（若单独选中其中某零件则优先只出选中件）；当 Plasticity 中有未确认的移动/旋转/倒角等操作时，不再直接报错，改为显示 10 秒倒计时提示并在你确认或取消后自动继续出图。
    - **2D 工程图四视图独立嵌套分组 & 单条闭合外轮廓曲线（v2.0.3 新增）**：`ISO A3 / A4`、`ANSI B / A` 工程图现在完全遵循三层嵌套打组（`PLASTILINE_Sheet_Views` → `View_Front` / `View_Left` / `View_Top` / `View_Isometric` → 各视图内部 `01_Silhouette` 置底、`04`、`03`、`02` 向上排列），并且四个视图各自独立合并为 **1 条带 `Z` 闭合标记的完整外轮廓曲线**，导进 Affinity 后可对任意单个视图一键填底色，同时完整保留 `00_Sheet_Frame` 图框与全部文字。
+   - **完整色彩工作台 + 逐张独立配色 + 极简无分割线 UI 重做 + 1:1 真实毫米批量导出（v2.1.0 重大升级）**：
+     - **外轮廓底色填充 & 完整色彩工作台**：支持软件画布凹多边形实时填色预览，并同步写入桌面 SVG / 2D 工程图与 Affinity 直导底层 `01_Silhouette`；支持可见线 / 外轮廓 / 圆角线独立改色、深色/浅灰两套独立配色、6 个最近使用 + 6 个最喜欢收藏、一键保存/套用自定义配色方案、全面板 HEX 输入及鼠标悬停色块直接 `Ctrl+C / Ctrl+V` 复制粘贴色值。
+     - **逐张线稿独立配色绑定**：左侧每张线稿独立保存各自的配色与背景，点击切换自动回溯，多选批量导出互不串色。
+     - **全新极简 UI 与三大实证修复**：融合胶囊单层控件、无分割线悬浮卡片、极细不遮挡滚动条、护眼浅灰画板、左侧拉宽自动切换两列响应式网格与细腻大占比缩略图；同步修复着色背景预览像素级对齐、Affinity 导出线宽精准匹配预览、以及批量导出严格 3D 真实毫米 1:1 同比例对齐。
 
 ---
 
 ## 界面与效果预览
 
-### 0. v2.0.0 重大更新：单条闭合外轮廓一键填色 & 多零件轮廓重构 & Plasticity 材质色联动
+### 0. v2.1.0 重大升级：全新极简无分割线工作台 · 轮廓实时填色 · 双列独立配色画廊
+
+| 中文界面（融合胶囊 · 轮廓实时填色 · 左侧两列独立配色） | English UI（Unified Capsules · Live Silhouette Fill · Per-Card Colors） |
+| :---: | :---: |
+| ![v2.1.0 中文工作台](screenshots/v210-studio-zh.jpg) | ![v2.1.0 English Studio](screenshots/v210-studio-en.jpg) |
+
+### 1. v2.0.0 底层引擎：单条闭合外轮廓一键填色 & 多零件轮廓重构 & Plasticity 材质色联动
 
 | Affinity 实拍：正视 / 等轴测 / 顶视三视角在底层 `01_Silhouette` 单条闭合曲线上一键填底色（零漏色、不遮挡内线） |
 | :---: |
@@ -175,10 +185,20 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
    - **Complete 2D Engineering Sheet Title Blocks & Text in Affinity (Fixed in v2.0.1)**: Exporting `ISO A3 / A4` or `ANSI B / A` 4-view engineering sheets to Affinity now opens the full layered SVG with `00_Sheet_Frame` borders, zone ticks (`1–6` / `A–D`), view labels, and editable title block text intact, alongside v2.0.0 bottom-pinned `01_Silhouette` and Plasticity material color toggle support.
    - **Plasticity Isolate Mode Detection & Safe Busy-Command Auto-Wait (New in v2.0.2)**: When Plasticity is in Isolate Mode (`.`) with nothing selected, PLASTILINE automatically detects and captures only the isolated bodies on screen (while still prioritizing explicit selection when a single body is picked). If Plasticity has an unconfirmed interactive command open (e.g. `move-item`), PLASTILINE now displays a friendly 10-second countdown and automatically resumes once you confirm or cancel in Plasticity.
    - **2D Engineering Sheet Per-View Nested Grouping & Single Closed Outer Silhouettes (New in v2.0.3)**: `ISO A3 / A4` and `ANSI B / A` 4-view engineering sheets now follow the same 3-level nested hierarchy (`PLASTILINE_Sheet_Views` → `View_Front` / `View_Left` / `View_Top` / `View_Isometric` → bottom-pinned `01_Silhouette`, `04_Hidden_Dashed`, `03_Smooth_Tangent`, `02_Sharp_Edges`), with each of the 4 views independently merged into **one single `Z`-closed outer silhouette curve** for instant per-view solid fill in Affinity while keeping `00_Sheet_Frame` borders and title block text intact.
+   - **Full Color Studio, Per-Sketch Style Binding, Borderless UI Redesign & True 1:1 3D mm Batch Export (Major Upgrade in v2.1.0)**:
+     - **Outer Silhouette Fill & Color Studio**: Live concave-polygon silhouette fill preview synced directly to SVG, 2D Engineering Sheets, and Affinity direct push; independent custom colors for Visible / Silhouette / Smooth lines; separate Dark vs Light-Gray palettes; 6 Recent + 6 Favorite fill swatches; one-click Custom Color Presets; inline & popup HEX input plus hover `Ctrl+C / Ctrl+V` clipboard copy/paste on every color swatch.
+     - **Per-Sketch Independent Color Styles**: Every saved sketch in the left gallery remembers its own colors, fill, and canvas background—switching cards restores its exact look, and multi-select batch exports preserve each sketch's individual colors.
+     - **Borderless Modern UI & Key Fixes**: Unified single-box `[swatch | width]` capsules, divider-free floating cards, slim non-overlapping scrollbars, eye-care light-gray canvas, responsive 1-to-2-column gallery grid with crisp fine-line thumbnails, plus pixel-accurate shaded background preview alignment, exact preview-matched Affinity stroke weights, and true 1:1 physical millimeter scale across batch-exported views.
 
 ---
 
-## What's New in v2.0.0 (Visual Showcase)
+## What's New in v2.1.0 (Visual Showcase)
+
+| English UI — Unified Capsules, Live Silhouette Fill & 2-Column Per-Sketch Gallery | Chinese UI — 融合胶囊、轮廓实时填色与双列独立配色画廊 |
+| :---: | :---: |
+| ![v2.1.0 English Studio](screenshots/v210-studio-en.jpg) | ![v2.1.0 Chinese Studio](screenshots/v210-studio-zh.jpg) |
+
+## What's New in v2.0.0 (Core Silhouette Engine)
 
 | One-Click Solid Fill in Affinity on Bottom-Pinned Single Closed `01_Silhouette` (Front / Iso / Top Views) |
 | :---: |

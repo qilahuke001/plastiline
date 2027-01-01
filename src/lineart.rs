@@ -27,6 +27,28 @@ pub struct HiddenLineOptions {
     pub silhouette_stroke: f32,
     pub smooth_stroke: f32,
     pub use_colors: bool,
+    #[serde(default = "default_visible_color")]
+    pub visible_color: [u8; 3],
+    #[serde(default = "default_silhouette_color")]
+    pub silhouette_color: [u8; 3],
+    #[serde(default = "default_smooth_color")]
+    pub smooth_color: [u8; 3],
+    #[serde(default = "default_dark_visible_color")]
+    pub dark_visible_color: [u8; 3],
+    #[serde(default = "default_dark_silhouette_color")]
+    pub dark_silhouette_color: [u8; 3],
+    #[serde(default = "default_dark_smooth_color")]
+    pub dark_smooth_color: [u8; 3],
+    #[serde(default)]
+    pub silhouette_fill_enabled: bool,
+    #[serde(default = "default_silhouette_fill_color")]
+    pub silhouette_fill_color: [u8; 3],
+    #[serde(default = "default_recent_fill_colors")]
+    pub recent_fill_colors: Vec<[u8; 3]>,
+    #[serde(default = "default_favorite_fill_colors")]
+    pub favorite_fill_colors: Vec<[u8; 3]>,
+    #[serde(default)]
+    pub custom_presets: Vec<CustomColorPreset>,
     // SHADED BACKGROUND
     pub shaded_enabled: bool,
     pub pixel_scale: f32,
@@ -58,6 +80,214 @@ pub struct HiddenLineOptions {
     pub curve_chord_angle: f32,
 }
 
+pub fn default_visible_color() -> [u8; 3] {
+    [24, 24, 27] // #18181B
+}
+
+pub fn default_silhouette_color() -> [u8; 3] {
+    [9, 9, 11] // #09090B
+}
+
+pub fn default_smooth_color() -> [u8; 3] {
+    [24, 24, 27] // #18181B
+}
+
+pub fn default_dark_visible_color() -> [u8; 3] {
+    [212, 218, 228] // #D4DAE4
+}
+
+pub fn default_dark_silhouette_color() -> [u8; 3] {
+    [245, 247, 252] // #F5F7FC
+}
+
+pub fn default_dark_smooth_color() -> [u8; 3] {
+    [212, 218, 228] // #D4DAE4
+}
+
+fn default_silhouette_fill_color() -> [u8; 3] {
+    [147, 197, 253] // Soft sky blue #93C5FD
+}
+
+fn default_recent_fill_colors() -> Vec<[u8; 3]> {
+    vec![
+        [147, 197, 253], // Sky blue
+        [242, 184, 216], // Soft pink
+        [166, 227, 197], // Mint green
+        [247, 176, 158], // Warm coral
+        [253, 224, 71],  // Soft yellow
+        [226, 232, 240], // Soft gray
+    ]
+}
+
+fn default_favorite_fill_colors() -> Vec<[u8; 3]> {
+    vec![
+        [147, 197, 253], // Sky blue
+        [242, 184, 216], // Soft pink
+        [166, 227, 197], // Mint green
+        [247, 176, 158], // Warm coral
+        [196, 181, 253], // Soft lavender
+        [226, 232, 240], // Soft gray
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomColorPreset {
+    pub name: String,
+    pub light_bg: bool,
+    #[serde(default)]
+    pub canvas_bg_mode: Option<u8>,
+    pub visible_color: [u8; 3],
+    pub silhouette_color: [u8; 3],
+    pub smooth_color: [u8; 3],
+    pub silhouette_fill_enabled: bool,
+    pub silhouette_fill_color: [u8; 3],
+}
+
+impl CustomColorPreset {
+    pub fn bg_mode(&self) -> u8 {
+        self.canvas_bg_mode.unwrap_or(if self.light_bg { 1 } else { 0 })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyleColorPrefs {
+    #[serde(default = "default_visible_color")]
+    pub visible_color: [u8; 3],
+    #[serde(default = "default_silhouette_color")]
+    pub silhouette_color: [u8; 3],
+    #[serde(default = "default_smooth_color")]
+    pub smooth_color: [u8; 3],
+    #[serde(default = "default_dark_visible_color")]
+    pub dark_visible_color: [u8; 3],
+    #[serde(default = "default_dark_silhouette_color")]
+    pub dark_silhouette_color: [u8; 3],
+    #[serde(default = "default_dark_smooth_color")]
+    pub dark_smooth_color: [u8; 3],
+    #[serde(default)]
+    pub silhouette_fill_enabled: bool,
+    #[serde(default = "default_silhouette_fill_color")]
+    pub silhouette_fill_color: [u8; 3],
+    #[serde(default = "default_recent_fill_colors")]
+    pub recent_fill_colors: Vec<[u8; 3]>,
+    #[serde(default = "default_favorite_fill_colors")]
+    pub favorite_fill_colors: Vec<[u8; 3]>,
+    #[serde(default)]
+    pub custom_presets: Vec<CustomColorPreset>,
+}
+
+impl Default for StyleColorPrefs {
+    fn default() -> Self {
+        Self {
+            visible_color: default_visible_color(),
+            silhouette_color: default_silhouette_color(),
+            smooth_color: default_smooth_color(),
+            dark_visible_color: default_dark_visible_color(),
+            dark_silhouette_color: default_dark_silhouette_color(),
+            dark_smooth_color: default_dark_smooth_color(),
+            silhouette_fill_enabled: false,
+            silhouette_fill_color: default_silhouette_fill_color(),
+            recent_fill_colors: default_recent_fill_colors(),
+            favorite_fill_colors: default_favorite_fill_colors(),
+            custom_presets: Vec::new(),
+        }
+    }
+}
+
+impl HiddenLineOptions {
+    pub fn apply_style_prefs(&mut self, p: &StyleColorPrefs) {
+        self.visible_color = p.visible_color;
+        self.silhouette_color = p.silhouette_color;
+        self.smooth_color = p.smooth_color;
+        self.dark_visible_color = p.dark_visible_color;
+        self.dark_silhouette_color = p.dark_silhouette_color;
+        self.dark_smooth_color = p.dark_smooth_color;
+        self.silhouette_fill_enabled = p.silhouette_fill_enabled;
+        self.silhouette_fill_color = p.silhouette_fill_color;
+        if !p.recent_fill_colors.is_empty() {
+            self.recent_fill_colors = p.recent_fill_colors.iter().copied().take(6).collect();
+        }
+        self.favorite_fill_colors = p.favorite_fill_colors.iter().copied().take(6).collect();
+        self.custom_presets = p.custom_presets.iter().cloned().take(12).collect();
+    }
+
+    pub fn to_style_prefs(&self) -> StyleColorPrefs {
+        StyleColorPrefs {
+            visible_color: self.visible_color,
+            silhouette_color: self.silhouette_color,
+            smooth_color: self.smooth_color,
+            dark_visible_color: self.dark_visible_color,
+            dark_silhouette_color: self.dark_silhouette_color,
+            dark_smooth_color: self.dark_smooth_color,
+            silhouette_fill_enabled: self.silhouette_fill_enabled,
+            silhouette_fill_color: self.silhouette_fill_color,
+            recent_fill_colors: self.recent_fill_colors.iter().copied().take(6).collect(),
+            favorite_fill_colors: self.favorite_fill_colors.iter().copied().take(6).collect(),
+            custom_presets: self.custom_presets.iter().cloned().take(12).collect(),
+        }
+    }
+
+    pub fn push_recent_fill_color(&mut self, col: [u8; 3]) {
+        self.recent_fill_colors.retain(|&c| c != col);
+        self.recent_fill_colors.insert(0, col);
+        self.recent_fill_colors.truncate(6);
+    }
+
+    pub fn toggle_favorite_fill_color(&mut self, col: [u8; 3]) -> bool {
+        if let Some(pos) = self.favorite_fill_colors.iter().position(|&c| c == col) {
+            self.favorite_fill_colors.remove(pos);
+            false
+        } else {
+            self.favorite_fill_colors.insert(0, col);
+            self.favorite_fill_colors.truncate(6);
+            true
+        }
+    }
+
+    pub fn save_custom_preset(&mut self, name: String, bg_mode: u8) {
+        let light_bg = bg_mode != 0;
+        let (vis_c, sil_c, sm_c) = if light_bg {
+            (self.visible_color, self.silhouette_color, self.smooth_color)
+        } else {
+            (self.dark_visible_color, self.dark_silhouette_color, self.dark_smooth_color)
+        };
+        let preset = CustomColorPreset {
+            name: name.clone(),
+            light_bg,
+            canvas_bg_mode: Some(bg_mode),
+            visible_color: vis_c,
+            silhouette_color: sil_c,
+            smooth_color: sm_c,
+            silhouette_fill_enabled: self.silhouette_fill_enabled,
+            silhouette_fill_color: self.silhouette_fill_color,
+        };
+        if let Some(existing) = self.custom_presets.iter_mut().find(|p| p.name == name) {
+            *existing = preset;
+        } else {
+            self.custom_presets.push(preset);
+            if self.custom_presets.len() > 12 {
+                self.custom_presets.remove(0);
+            }
+        }
+    }
+
+    pub fn apply_custom_preset(&mut self, idx: usize) -> Option<u8> {
+        let p = self.custom_presets.get(idx)?.clone();
+        let mode = p.bg_mode();
+        if mode != 0 {
+            self.visible_color = p.visible_color;
+            self.silhouette_color = p.silhouette_color;
+            self.smooth_color = p.smooth_color;
+        } else {
+            self.dark_visible_color = p.visible_color;
+            self.dark_silhouette_color = p.silhouette_color;
+            self.dark_smooth_color = p.smooth_color;
+        }
+        self.silhouette_fill_enabled = p.silhouette_fill_enabled;
+        self.silhouette_fill_color = p.silhouette_fill_color;
+        Some(mode)
+    }
+}
+
 impl Default for HiddenLineOptions {
     fn default() -> Self {
         Self {
@@ -67,6 +297,17 @@ impl Default for HiddenLineOptions {
             silhouette_stroke: 0.5,
             smooth_stroke: 0.25,
             use_colors: true,
+            visible_color: default_visible_color(),
+            silhouette_color: default_silhouette_color(),
+            smooth_color: default_smooth_color(),
+            dark_visible_color: default_dark_visible_color(),
+            dark_silhouette_color: default_dark_silhouette_color(),
+            dark_smooth_color: default_dark_smooth_color(),
+            silhouette_fill_enabled: false,
+            silhouette_fill_color: default_silhouette_fill_color(),
+            recent_fill_colors: default_recent_fill_colors(),
+            favorite_fill_colors: default_favorite_fill_colors(),
+            custom_presets: Vec::new(),
             shaded_enabled: false,
             pixel_scale: 2.0,
             hidden_enabled: false,
@@ -179,6 +420,31 @@ pub struct SubViewLayers {
     pub layers: LineLayers,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotColorStyle {
+    pub light_bg: bool,
+    #[serde(default)]
+    pub canvas_bg_mode: Option<u8>,
+    pub use_colors: bool,
+    pub visible_color: [u8; 3],
+    pub silhouette_color: [u8; 3],
+    pub smooth_color: [u8; 3],
+    #[serde(default = "default_dark_visible_color")]
+    pub dark_visible_color: [u8; 3],
+    #[serde(default = "default_dark_silhouette_color")]
+    pub dark_silhouette_color: [u8; 3],
+    #[serde(default = "default_dark_smooth_color")]
+    pub dark_smooth_color: [u8; 3],
+    pub silhouette_fill_enabled: bool,
+    pub silhouette_fill_color: [u8; 3],
+}
+
+impl SnapshotColorStyle {
+    pub fn bg_mode(&self) -> u8 {
+        self.canvas_bg_mode.unwrap_or(if self.light_bg { 1 } else { 0 })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineArtSnapshot {
     pub id: String,
@@ -197,7 +463,39 @@ pub struct LineArtSnapshot {
     pub shaded_overlays: Vec<ShadedOverlay>,
     #[serde(default)]
     pub sub_views: Vec<SubViewLayers>,
+    #[serde(default)]
+    pub color_style: Option<SnapshotColorStyle>,
+    #[serde(default)]
+    pub px_per_mm: Option<f64>,
     pub layers: LineLayers,
+}
+
+impl LineArtSnapshot {
+    /// Exact preview-coordinate pixels per physical millimeter (mm), so batch exports
+    /// can normalize Current View (live viewport zoom) and Standard Views to a true 1:1 3D mm scale.
+    pub fn effective_px_per_mm(&self) -> Option<f64> {
+        if let Some(ppm) = self.px_per_mm {
+            if ppm.is_finite() && ppm > 1e-9 {
+                return Some(ppm);
+            }
+        }
+        let diag_mm = (self.bbox_mm[0].powi(2) + self.bbox_mm[1].powi(2) + self.bbox_mm[2].powi(2)).sqrt();
+        if !diag_mm.is_finite() || diag_mm <= 1e-3 {
+            return None;
+        }
+        let is_current = self.name.contains("当前视角") || self.name.contains("Current");
+        if is_current {
+            let h_mm = self.camera.height * 1000.0;
+            if h_mm.is_finite() && h_mm > 1e-3 {
+                return Some(1080.0 / h_mm);
+            }
+        } else if self.sub_views.is_empty() && !self.id.starts_with("sheet_") {
+            // Standard single-view capture in NATIVE_HLR_SCRIPT_BODY:
+            // cellH = 1080 - 2*64 = 952, pxScale = 952 * 0.42, S = (diag_mm / 1000) * 0.65
+            return Some((952.0 * 0.42) / (diag_mm * 0.65));
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2016,11 +2314,19 @@ pub fn upgrade_snapshot_outer_silhouette(snap: &mut LineArtSnapshot) -> bool {
     true
 }
 
+#[derive(Debug, Clone)]
 pub struct LayerVisibility {
     pub silhouette: bool,
     pub sharp: bool,
     pub smooth: bool,
     pub hidden: bool,
+    pub silhouette_fill: Option<[u8; 3]>,
+    pub visible_color: [u8; 3],
+    pub silhouette_color: [u8; 3],
+    pub smooth_color: [u8; 3],
+    pub visible_stroke: f64,
+    pub silhouette_stroke: f64,
+    pub hidden_stroke: f64,
 }
 
 impl Default for LayerVisibility {
@@ -2030,7 +2336,24 @@ impl Default for LayerVisibility {
             sharp: true,
             smooth: true,
             hidden: true,
+            silhouette_fill: None,
+            visible_color: default_visible_color(),
+            silhouette_color: default_silhouette_color(),
+            smooth_color: default_smooth_color(),
+            visible_stroke: 0.5,
+            silhouette_stroke: 0.5,
+            hidden_stroke: 0.25,
         }
+    }
+}
+
+impl LayerVisibility {
+    pub fn export_weights(&self, weight_scale: f64, grid_scale: f64) -> (f64, f64, f64) {
+        let s = (weight_scale * grid_scale).max(0.1);
+        let w_sil = (self.silhouette_stroke * 3.2 * s).clamp(0.25, 20.0);
+        let w_inner = (self.visible_stroke * 2.4 * s).clamp(0.18, 16.0);
+        let w_hid = (self.hidden_stroke * 2.4 * s).clamp(0.15, 12.0);
+        (w_sil, w_inner, w_hid)
     }
 }
 
@@ -2222,6 +2545,99 @@ fn apply_sheet_color_toggle(raw: &str, use_colors: bool) -> String {
     }
 }
 
+fn hex_rgb(c: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+fn replace_group_stroke_svg(raw: &str, group_id: &str, stroke_hex: &str) -> String {
+    let needle = format!("id=\"{}\"", group_id);
+    let mut out = String::with_capacity(raw.len() + 64);
+    let mut rest = raw;
+    while let Some(idx) = rest.find(&needle) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if let Some(tag_end) = after.find('>') {
+            let tag = &after[..=tag_end];
+            if let Some(s_pos) = tag.find("stroke=\"") {
+                let s_val = &tag[s_pos + 8..];
+                if let Some(q_end) = s_val.find('"') {
+                    out.push_str(&tag[..s_pos + 8]);
+                    out.push_str(stroke_hex);
+                    out.push_str(&s_val[q_end..]);
+                } else {
+                    out.push_str(tag);
+                }
+            } else {
+                out.push_str(tag);
+            }
+            rest = &after[tag_end + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn apply_custom_line_colors_svg(raw: &str, vis: &LayerVisibility) -> String {
+    let mut out = raw.to_string();
+    if vis.silhouette_color != default_silhouette_color() {
+        out = replace_group_stroke_svg(&out, "01_Silhouette", &hex_rgb(vis.silhouette_color));
+    }
+    if vis.visible_color != default_visible_color() {
+        out = replace_group_stroke_svg(&out, "02_Sharp_Edges", &hex_rgb(vis.visible_color));
+    }
+    if vis.smooth_color != default_smooth_color() {
+        out = replace_group_stroke_svg(&out, "03_Smooth_Tangent", &hex_rgb(vis.smooth_color));
+    }
+    out
+}
+
+fn apply_silhouette_fill_svg(raw: &str, fill: Option<[u8; 3]>) -> String {
+    let Some([r, g, b]) = fill else {
+        return raw.to_string();
+    };
+    let fill_attr = format!("id=\"01_Silhouette\" fill=\"#{:02X}{:02X}{:02X}\"", r, g, b);
+    if raw.contains("id=\"01_Silhouette\" fill=\"none\"") {
+        raw.replace("id=\"01_Silhouette\" fill=\"none\"", &fill_attr)
+    } else {
+        raw.replace("id=\"01_Silhouette\"", &fill_attr)
+    }
+}
+
+pub fn resolve_snapshot_export_style(
+    snap: &LineArtSnapshot,
+    fallback_vis: &LayerVisibility,
+    fallback_use_colors: bool,
+) -> (LayerVisibility, bool) {
+    if let Some(ref st) = snap.color_style {
+        (
+            LayerVisibility {
+                silhouette: fallback_vis.silhouette,
+                sharp: fallback_vis.sharp,
+                smooth: fallback_vis.smooth,
+                hidden: fallback_vis.hidden,
+                silhouette_fill: if st.silhouette_fill_enabled {
+                    Some(st.silhouette_fill_color)
+                } else {
+                    None
+                },
+                visible_color: st.visible_color,
+                silhouette_color: st.silhouette_color,
+                smooth_color: st.smooth_color,
+                visible_stroke: fallback_vis.visible_stroke,
+                silhouette_stroke: fallback_vis.silhouette_stroke,
+                hidden_stroke: fallback_vis.hidden_stroke,
+            },
+            st.use_colors,
+        )
+    } else {
+        (fallback_vis.clone(), fallback_use_colors)
+    }
+}
+
 pub fn build_svg(
     snap: &LineArtSnapshot,
     vis: &LayerVisibility,
@@ -2230,13 +2646,18 @@ pub fn build_svg(
     height: f64,
     use_colors: bool,
 ) -> String {
+    let (eff_vis, eff_use_colors) = resolve_snapshot_export_style(snap, vis, use_colors);
+    let vis = &eff_vis;
+    let use_colors = eff_use_colors;
     if let Some(ref raw) = snap.raw_native_svg {
         if raw.contains("<!-- PLASTILINE_NATIVE_HLR -->")
             && (raw.contains("00_Shaded_Background")
                 || raw.contains("00_Sheet_Frame")
                 || raw.contains("05_Hatching"))
         {
-            return apply_sheet_color_toggle(raw, use_colors);
+            let toggled = apply_sheet_color_toggle(raw, use_colors);
+            let styled = apply_custom_line_colors_svg(&toggled, vis);
+            return apply_silhouette_fill_svg(&styled, vis.silhouette_fill);
         }
         if !raw.contains("<!-- PLASTILINE_NATIVE_HLR -->") {
             return crate::plasticity_native_svg::build_styled_native_svg(raw, vis, weight_scale);
@@ -2253,12 +2674,16 @@ pub fn build_svg(
         width, height
     ));
 
-    // Bottom-to-top in SVG / Affinity: 01_Silhouette at the very bottom; 02 & 03 share identical 1.8 stroke & #18181B default
+    let sil_hex = hex_rgb(vis.silhouette_color);
+    let vis_hex = hex_rgb(vis.visible_color);
+    let sm_hex = hex_rgb(vis.smooth_color);
+    let (w_sil, w_inner, w_hid) = vis.export_weights(weight_scale, 1.0);
+    // Bottom-to-top in SVG / Affinity: 01_Silhouette at the very bottom; 02 & 03 share identical inner weight
     let specs: [(&str, &Vec<Vec<Pt2>>, &[Option<[u8; 3]>], bool, &str, f64, Option<&str>, f64, bool); 4] = [
-        ("01_Silhouette", &mapped.silhouette, &[], vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0, false),
-        ("04_Hidden_Dashed", &mapped.hidden, &mapped.hidden_colors, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75, true),
-        ("03_Smooth_Tangent", &mapped.smooth, &mapped.smooth_colors, vis.smooth, "#18181B", 1.8 * weight_scale, None, 1.0, true),
-        ("02_Sharp_Edges", &mapped.sharp, &mapped.sharp_colors, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0, true),
+        ("01_Silhouette", &mapped.silhouette, &[], vis.silhouette, sil_hex.as_str(), w_sil, None, 1.0, false),
+        ("04_Hidden_Dashed", &mapped.hidden, &mapped.hidden_colors, vis.hidden, "#9CA3AF", w_hid, Some("6 5"), 0.75, true),
+        ("03_Smooth_Tangent", &mapped.smooth, &mapped.smooth_colors, vis.smooth, sm_hex.as_str(), w_inner, None, 1.0, true),
+        ("02_Sharp_Edges", &mapped.sharp, &mapped.sharp_colors, vis.sharp, vis_hex.as_str(), w_inner, None, 1.0, true),
     ];
 
     for (name, pls, cols, enabled, color, w, dash, op, allow_per_path_col) in specs {
@@ -2273,9 +2698,17 @@ pub fn build_svg(
         } else {
             String::new()
         };
+        let fill_attr = if name == "01_Silhouette" {
+            match vis.silhouette_fill {
+                Some([r, g, b]) => format!("#{:02X}{:02X}{:02X}", r, g, b),
+                None => "none".to_string(),
+            }
+        } else {
+            "none".to_string()
+        };
         s.push_str(&format!(
-            "  <g id=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}{}>\n",
-            name, color, w, dash_attr, op_attr
+            "  <g id=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}{}>\n",
+            name, fill_attr, color, w, dash_attr, op_attr
         ));
         for (idx, pl) in pls.iter().enumerate() {
             let d = polyline_to_smooth_svg_path(pl);
@@ -2316,19 +2749,23 @@ pub fn build_svg_batch(
     let cell_w = ((width - margin * (cols as f64 + 1.0)) / cols as f64).max(80.0);
     let cell_h = ((height - margin * (rows as f64 + 1.0)) / rows as f64).max(80.0);
 
-    let mut max_span_x = 1e-6_f64;
-    let mut max_span_y = 1e-6_f64;
+    // True 1:1 physical millimeter scale across all selected snapshots
+    let mut max_mm_x = 1e-6_f64;
+    let mut max_mm_y = 1e-6_f64;
     let mut boxes = Vec::with_capacity(n);
+    let mut ppms = Vec::with_capacity(n);
     for snap in snaps {
+        let ppm = snap.effective_px_per_mm().unwrap_or(1.0);
+        ppms.push(ppm);
         if let Some((bx0, bx1, by0, by1)) = snap.layers.bounds() {
-            max_span_x = max_span_x.max(bx1 - bx0);
-            max_span_y = max_span_y.max(by1 - by0);
+            max_mm_x = max_mm_x.max((bx1 - bx0) / ppm);
+            max_mm_y = max_mm_y.max((by1 - by0) / ppm);
             boxes.push((bx0, bx1, by0, by1));
         } else {
             boxes.push((0.0, 0.0, 0.0, 0.0));
         }
     }
-    let scale = (cell_w / max_span_x).min(cell_h / max_span_y) * 0.90;
+    let px_per_mm_out = (cell_w / max_mm_x).min(cell_h / max_mm_y) * 0.90;
 
     let mut s = String::new();
     s.push_str(&format!(
@@ -2340,7 +2777,8 @@ pub fn build_svg_batch(
         width, height
     ));
 
-    for (idx, (snap, (bx0, bx1, by0, by1))) in snaps.iter().zip(boxes.iter()).enumerate() {
+    for (idx, ((snap, (bx0, bx1, by0, by1)), &ppm)) in snaps.iter().zip(boxes.iter()).zip(ppms.iter()).enumerate() {
+        let scale = px_per_mm_out / ppm;
         let col = idx % cols;
         let row = idx / cols;
         let cx = margin + col as f64 * (cell_w + margin) + cell_w * 0.5;
@@ -2350,11 +2788,17 @@ pub fn build_svg_batch(
         let safe_id = format!("View_{}_{}", idx + 1, snap.view_mode);
         s.push_str(&format!("  <g id=\"{}\">\n", safe_id));
 
+        let (snap_vis, snap_use_colors) = resolve_snapshot_export_style(snap, vis, use_colors);
+        let grid_scale = if cols >= 3 { 0.55 } else if cols == 2 { 0.68 } else { 1.0 };
+        let (w_sil, w_inner, w_hid) = snap_vis.export_weights(weight_scale, grid_scale);
+        let sil_hex = hex_rgb(snap_vis.silhouette_color);
+        let vis_hex = hex_rgb(snap_vis.visible_color);
+        let sm_hex = hex_rgb(snap_vis.smooth_color);
         let specs: [(&str, &Vec<Vec<Pt2>>, &[Option<[u8; 3]>], bool, &str, f64, Option<&str>, f64, bool); 4] = [
-            ("01_Silhouette", &snap.layers.silhouette, &[], vis.silhouette, "#09090B", 3.0 * weight_scale, None, 1.0, false),
-            ("04_Hidden_Dashed", &snap.layers.hidden, &snap.layers.hidden_colors, vis.hidden, "#9CA3AF", 1.1 * weight_scale, Some("6 5"), 0.75, true),
-            ("03_Smooth_Tangent", &snap.layers.smooth, &snap.layers.smooth_colors, vis.smooth, "#18181B", 1.8 * weight_scale, None, 1.0, true),
-            ("02_Sharp_Edges", &snap.layers.sharp, &snap.layers.sharp_colors, vis.sharp, "#18181B", 1.8 * weight_scale, None, 1.0, true),
+            ("01_Silhouette", &snap.layers.silhouette, &[], snap_vis.silhouette, sil_hex.as_str(), w_sil, None, 1.0, false),
+            ("04_Hidden_Dashed", &snap.layers.hidden, &snap.layers.hidden_colors, snap_vis.hidden, "#9CA3AF", w_hid, Some("6 5"), 0.75, true),
+            ("03_Smooth_Tangent", &snap.layers.smooth, &snap.layers.smooth_colors, snap_vis.smooth, sm_hex.as_str(), w_inner, None, 1.0, true),
+            ("02_Sharp_Edges", &snap.layers.sharp, &snap.layers.sharp_colors, snap_vis.sharp, vis_hex.as_str(), w_inner, None, 1.0, true),
         ];
 
         for (name, pls, pcols, enabled, color, w, dash, op, allow_per_path_col) in specs {
@@ -2369,9 +2813,17 @@ pub fn build_svg_batch(
             } else {
                 String::new()
             };
+            let fill_attr = if name == "01_Silhouette" {
+                match snap_vis.silhouette_fill {
+                    Some([r, g, b]) => format!("#{:02X}{:02X}{:02X}", r, g, b),
+                    None => "none".to_string(),
+                }
+            } else {
+                "none".to_string()
+            };
             s.push_str(&format!(
-                "    <g id=\"{}_{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}{}>\n",
-                safe_id, name, color, w, dash_attr, op_attr
+                "    <g id=\"{}_{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}{}>\n",
+                safe_id, name, fill_attr, color, w, dash_attr, op_attr
             ));
             for (pidx, pl) in pls.iter().enumerate() {
                 let mapped_pts: Vec<Pt2> = pl
@@ -2380,7 +2832,7 @@ pub fn build_svg_batch(
                     .collect();
                 let d = polyline_to_smooth_svg_path(&mapped_pts);
                 if !d.is_empty() {
-                    let p_col = if use_colors && allow_per_path_col {
+                    let p_col = if snap_use_colors && allow_per_path_col {
                         pcols
                             .get(pidx)
                             .copied()
@@ -2428,6 +2880,9 @@ pub fn build_affinity_js(
     doc_uuid: Option<&str>,
     use_colors: bool,
 ) -> String {
+    let (eff_vis, eff_use_colors) = resolve_snapshot_export_style(snap, vis, use_colors);
+    let vis = &eff_vis;
+    let use_colors = eff_use_colors;
     let margin = (target_w.min(target_h) * 0.085).max(60.0);
     let empty: Vec<Vec<Pt2>> = Vec::new();
 
@@ -2460,6 +2915,8 @@ pub fn build_affinity_js(
                 })
                 .collect()
         };
+        let grid_scale = if snap.sub_views.len() >= 5 { 0.55 } else { 0.72 };
+        let (w_sil, w_inner, w_hid) = vis.export_weights(weight_scale, grid_scale);
         snap.sub_views
             .iter()
             .map(|sv| {
@@ -2470,23 +2927,24 @@ pub fn build_affinity_js(
                 serde_json::json!({
                     "viewName": sv.name,
                     "layers": {
-                        "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "colors": encode_affinity_colors(&sv.layers.hidden_colors, hid_pls.len(), vis.hidden, use_colors), "polylines": hid_pls },
-                        "smooth": { "name": "03_Smooth_Tangent", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&sv.layers.smooth_colors, sm_pls.len(), vis.smooth, use_colors), "polylines": sm_pls },
-                        "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&sv.layers.sharp_colors, sh_pls.len(), vis.sharp, use_colors), "polylines": sh_pls },
-                        "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": sil_pls }
+                        "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": w_hid, "dash": [6, 5], "colors": encode_affinity_colors(&sv.layers.hidden_colors, hid_pls.len(), vis.hidden, use_colors), "polylines": hid_pls },
+                        "smooth": { "name": "03_Smooth_Tangent", "rgba": [vis.smooth_color[0], vis.smooth_color[1], vis.smooth_color[2], 255], "weight": w_inner, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&sv.layers.smooth_colors, sm_pls.len(), vis.smooth, use_colors), "polylines": sm_pls },
+                        "sharp": { "name": "02_Sharp_Edges", "rgba": [vis.visible_color[0], vis.visible_color[1], vis.visible_color[2], 255], "weight": w_inner, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&sv.layers.sharp_colors, sh_pls.len(), vis.sharp, use_colors), "polylines": sh_pls },
+                        "silhouette": { "name": "01_Silhouette", "rgba": [vis.silhouette_color[0], vis.silhouette_color[1], vis.silhouette_color[2], 255], "fillRgba": vis.silhouette_fill.map(|[r, g, b]| serde_json::json!([r, g, b, 255])).unwrap_or(serde_json::Value::Null), "weight": w_sil, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": sil_pls }
                     }
                 })
             })
             .collect()
     } else {
         let mapped = map_to_canvas(&snap.layers, target_w, target_h, margin);
+        let (w_sil, w_inner, w_hid) = vis.export_weights(weight_scale, 1.0);
         vec![serde_json::json!({
             "viewName": "",
             "layers": {
-                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": 1.15 * weight_scale, "dash": [6, 5], "colors": encode_affinity_colors(&mapped.hidden_colors, mapped.hidden.len(), vis.hidden, use_colors), "polylines": if vis.hidden { &mapped.hidden } else { &empty } },
-                "smooth": { "name": "03_Smooth_Tangent", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&mapped.smooth_colors, mapped.smooth.len(), vis.smooth, use_colors), "polylines": if vis.smooth { &mapped.smooth } else { &empty } },
-                "sharp": { "name": "02_Sharp_Edges", "rgba": [24, 24, 27, 255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&mapped.sharp_colors, mapped.sharp.len(), vis.sharp, use_colors), "polylines": if vis.sharp { &mapped.sharp } else { &empty } },
-                "silhouette": { "name": "01_Silhouette", "rgba": [9, 9, 11, 255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": if vis.silhouette { &mapped.silhouette } else { &empty } }
+                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156, 163, 175, 255], "weight": w_hid, "dash": [6, 5], "colors": encode_affinity_colors(&mapped.hidden_colors, mapped.hidden.len(), vis.hidden, use_colors), "polylines": if vis.hidden { &mapped.hidden } else { &empty } },
+                "smooth": { "name": "03_Smooth_Tangent", "rgba": [vis.smooth_color[0], vis.smooth_color[1], vis.smooth_color[2], 255], "weight": w_inner, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&mapped.smooth_colors, mapped.smooth.len(), vis.smooth, use_colors), "polylines": if vis.smooth { &mapped.smooth } else { &empty } },
+                "sharp": { "name": "02_Sharp_Edges", "rgba": [vis.visible_color[0], vis.visible_color[1], vis.visible_color[2], 255], "weight": w_inner, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&mapped.sharp_colors, mapped.sharp.len(), vis.sharp, use_colors), "polylines": if vis.sharp { &mapped.sharp } else { &empty } },
+                "silhouette": { "name": "01_Silhouette", "rgba": [vis.silhouette_color[0], vis.silhouette_color[1], vis.silhouette_color[2], 255], "fillRgba": vis.silhouette_fill.map(|[r, g, b]| serde_json::json!([r, g, b, 255])).unwrap_or(serde_json::Value::Null), "weight": w_sil, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": if vis.silhouette { &mapped.silhouette } else { &empty } }
             }
         })]
     };
@@ -2557,6 +3015,9 @@ function addLayerGroup(spec, dpiScale) {{
     b.indices.push(j);
   }}
 
+  const shapeFill = spec.fillRgba
+    ? FillDescriptor.createSolid(RGBA8(spec.fillRgba[0], spec.fillRgba[1], spec.fillRgba[2], spec.fillRgba[3]), BlendMode.Normal)
+    : null;
   const builder = AddChildNodesCommandBuilder.create();
   let nodeCount = 0;
   for (const bucket of buckets.values()) {{
@@ -2583,7 +3044,7 @@ function addLayerGroup(spec, dpiScale) {{
         addedAny = true;
       }}
       if (addedAny) {{
-        builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+        builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, shapeFill, strokeFill, lineStyle, null));
         nodeCount++;
       }}
     }}
@@ -2601,7 +3062,7 @@ function addLayerGroup(spec, dpiScale) {{
   return groupNode;
 }}
 
-const dpiScale = Math.max(1.0, (doc.widthPixels || CANVAS_W) / 1200);
+const dpiScale = Math.max(0.5, (doc.widthPixels || CANVAS_W) / 1920);
 const topLevelNodes = [];
 for (const vw of VIEWS) {{
   const layerGroups = [];
@@ -2658,23 +3119,29 @@ pub fn build_affinity_batch_js(
     let cell_w = ((target_w - margin * (cols as f64 + 1.0)) / cols as f64).max(80.0);
     let cell_h = ((target_h - margin * (rows as f64 + 1.0)) / rows as f64).max(80.0);
 
-    // Compute unified world scale across all selected snapshots so multi-angle views match scale
-    let mut max_span_x = 1e-6_f64;
-    let mut max_span_y = 1e-6_f64;
+    // True 1:1 physical millimeter scale across all selected snapshots:
+    // Normalize each snapshot's preview coordinates by its exact px_per_mm so Current View
+    // (live viewport zoom) and Standard Views export at identical 3D physical scale.
+    let mut max_mm_x = 1e-6_f64;
+    let mut max_mm_y = 1e-6_f64;
     let mut boxes = Vec::with_capacity(n);
+    let mut ppms = Vec::with_capacity(n);
     for s in snaps {
+        let ppm = s.effective_px_per_mm().unwrap_or(1.0);
+        ppms.push(ppm);
         if let Some((bx0, bx1, by0, by1)) = s.layers.bounds() {
-            max_span_x = max_span_x.max(bx1 - bx0);
-            max_span_y = max_span_y.max(by1 - by0);
+            max_mm_x = max_mm_x.max((bx1 - bx0) / ppm);
+            max_mm_y = max_mm_y.max((by1 - by0) / ppm);
             boxes.push((bx0, bx1, by0, by1));
         } else {
             boxes.push((0.0, 0.0, 0.0, 0.0));
         }
     }
-    let scale = (cell_w / max_span_x).min(cell_h / max_span_y) * 0.90;
+    let px_per_mm_out = (cell_w / max_mm_x).min(cell_h / max_mm_y) * 0.90;
 
     let mut items_json = Vec::with_capacity(n);
-    for (idx, (snap, (bx0, bx1, by0, by1))) in snaps.iter().zip(boxes.iter()).enumerate() {
+    for (idx, ((snap, (bx0, bx1, by0, by1)), &ppm)) in snaps.iter().zip(boxes.iter()).zip(ppms.iter()).enumerate() {
+        let scale = px_per_mm_out / ppm;
         let col = idx % cols;
         let row = idx / cols;
         let cx = margin + col as f64 * (cell_w + margin) + cell_w * 0.5;
@@ -2700,18 +3167,21 @@ pub fn build_affinity_batch_js(
                 .collect()
         };
 
-        let hid_pls = map_group(&snap.layers.hidden, vis.hidden);
-        let sm_pls = map_group(&snap.layers.smooth, vis.smooth);
-        let sh_pls = map_group(&snap.layers.sharp, vis.sharp);
-        let sil_pls = map_group(&snap.layers.silhouette, vis.silhouette);
+        let (snap_vis, snap_use_colors) = resolve_snapshot_export_style(snap, vis, use_colors);
+        let grid_scale = if cols >= 3 { 0.55 } else if cols == 2 { 0.68 } else { 1.0 };
+        let (w_sil, w_inner, w_hid) = snap_vis.export_weights(weight_scale, grid_scale);
+        let hid_pls = map_group(&snap.layers.hidden, snap_vis.hidden);
+        let sm_pls = map_group(&snap.layers.smooth, snap_vis.smooth);
+        let sh_pls = map_group(&snap.layers.sharp, snap_vis.sharp);
+        let sil_pls = map_group(&snap.layers.silhouette, snap_vis.silhouette);
 
         items_json.push(serde_json::json!({
             "groupName": format!("Plasticity_{}", snap.name.replace('"', "").replace('\'', "")),
             "layers": {
-                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156,163,175,255], "weight": 1.15 * weight_scale, "dash": [6,5], "colors": encode_affinity_colors(&snap.layers.hidden_colors, hid_pls.len(), vis.hidden, use_colors), "polylines": hid_pls },
-                "smooth": { "name": "03_Smooth_Tangent", "rgba": [24,24,27,255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&snap.layers.smooth_colors, sm_pls.len(), vis.smooth, use_colors), "polylines": sm_pls },
-                "sharp": { "name": "02_Sharp_Edges", "rgba": [24,24,27,255], "weight": 1.8 * weight_scale, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&snap.layers.sharp_colors, sh_pls.len(), vis.sharp, use_colors), "polylines": sh_pls },
-                "silhouette": { "name": "01_Silhouette", "rgba": [9,9,11,255], "weight": 3.0 * weight_scale, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": sil_pls }
+                "hidden": { "name": "04_Hidden_Dashed", "rgba": [156,163,175,255], "weight": w_hid, "dash": [6,5], "colors": encode_affinity_colors(&snap.layers.hidden_colors, hid_pls.len(), snap_vis.hidden, snap_use_colors), "polylines": hid_pls },
+                "smooth": { "name": "03_Smooth_Tangent", "rgba": [snap_vis.smooth_color[0], snap_vis.smooth_color[1], snap_vis.smooth_color[2], 255], "weight": w_inner, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&snap.layers.smooth_colors, sm_pls.len(), snap_vis.smooth, snap_use_colors), "polylines": sm_pls },
+                "sharp": { "name": "02_Sharp_Edges", "rgba": [snap_vis.visible_color[0], snap_vis.visible_color[1], snap_vis.visible_color[2], 255], "weight": w_inner, "dash": serde_json::Value::Null, "colors": encode_affinity_colors(&snap.layers.sharp_colors, sh_pls.len(), snap_vis.sharp, snap_use_colors), "polylines": sh_pls },
+                "silhouette": { "name": "01_Silhouette", "rgba": [snap_vis.silhouette_color[0], snap_vis.silhouette_color[1], snap_vis.silhouette_color[2], 255], "fillRgba": snap_vis.silhouette_fill.map(|[r, g, b]| serde_json::json!([r, g, b, 255])).unwrap_or(serde_json::Value::Null), "weight": w_sil, "dash": serde_json::Value::Null, "colors": serde_json::Value::Null, "polylines": sil_pls }
             }
         }));
     }
@@ -2748,7 +3218,7 @@ if (!doc) {{
   doc = Document.create(o);
 }}
 
-const dpiScale = Math.max(1.0, (doc.widthPixels || CANVAS_W) / 1200);
+const dpiScale = Math.max(0.5, (doc.widthPixels || CANVAS_W) / 1920);
 const viewGroups = [];
 
 for (const item of ITEMS) {{
@@ -2785,6 +3255,9 @@ for (const item of ITEMS) {{
       }}
       b.indices.push(j);
     }}
+    const shapeFill = spec.fillRgba
+      ? FillDescriptor.createSolid(RGBA8(spec.fillRgba[0], spec.fillRgba[1], spec.fillRgba[2], spec.fillRgba[3]), BlendMode.Normal)
+      : null;
     const builder = AddChildNodesCommandBuilder.create();
     let nodeCount = 0;
     for (const bucket of buckets.values()) {{
@@ -2811,7 +3284,7 @@ for (const item of ITEMS) {{
           addedAny = true;
         }}
         if (addedAny) {{
-          builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, null, strokeFill, lineStyle, null));
+          builder.addPolyCurveNode(PolyCurveNodeDefinition.create(poly, shapeFill, strokeFill, lineStyle, null));
           nodeCount++;
         }}
       }}
@@ -2886,6 +3359,28 @@ pub fn save_snapshots(list: &[LineArtSnapshot]) {
     }
 }
 
+fn style_prefs_path() -> PathBuf {
+    let p = storage_path();
+    p.parent()
+        .map(|d| d.join("style_prefs.json"))
+        .unwrap_or_else(|| PathBuf::from("style_prefs.json"))
+}
+
+pub fn load_style_prefs() -> StyleColorPrefs {
+    let p = style_prefs_path();
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_style_prefs(prefs: &StyleColorPrefs) {
+    let p = style_prefs_path();
+    if let Ok(s) = serde_json::to_string_pretty(prefs) {
+        let _ = fs::write(p, s);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2918,6 +3413,8 @@ mod tests {
             raw_native_svg: None,
             shaded_overlays: Vec::new(),
             sub_views: Vec::new(),
+            color_style: None,
+            px_per_mm: None,
             layers,
         };
         let vis = LayerVisibility::default();
@@ -3004,7 +3501,7 @@ mod tests {
         assert_eq!(parsed.smooth.len(), 1);
         assert_eq!(parsed.hidden.len(), 1);
 
-        let vis_no_hid = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false };
+        let vis_no_hid = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false, ..LayerVisibility::default() };
         let styled = crate::plasticity_native_svg::build_styled_native_svg(sample_native, &vis_no_hid, 2.0);
         assert!(styled.contains("A 50 50 0 0 1 250 150"), "native A arc must be preserved losslessly");
         assert!(!styled.contains("Edge-Hidden-NotSmooth"), "disabled hidden layer should be omitted");
@@ -3059,6 +3556,8 @@ mod tests {
             raw_native_svg: None,
             shaded_overlays: Vec::new(),
             sub_views: Vec::new(),
+            color_style: None,
+            px_per_mm: None,
             layers: syn,
         };
         let vis = LayerVisibility::default();
@@ -3066,8 +3565,8 @@ mod tests {
         let svg_mono = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, false);
         assert!(svg_mono.find("id=\"01_Silhouette\"").unwrap() < svg_mono.find("id=\"03_Smooth_Tangent\"").unwrap());
         assert!(svg_mono.find("id=\"03_Smooth_Tangent\"").unwrap() < svg_mono.find("id=\"02_Sharp_Edges\"").unwrap());
-        assert!(svg_mono.contains("id=\"03_Smooth_Tangent\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.80\""));
-        assert!(svg_mono.contains("id=\"02_Sharp_Edges\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.80\""));
+        assert!(svg_mono.contains("id=\"03_Smooth_Tangent\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.20\""));
+        assert!(svg_mono.contains("id=\"02_Sharp_Edges\" fill=\"none\" stroke=\"#18181B\" stroke-width=\"1.20\""));
         assert!(!svg_mono.contains("#114D00"), "mono mode must not emit Plasticity colors");
 
         // use_colors = true: 02 & 03 keep identical 1.8 weight and carry exact Plasticity colors
@@ -3106,6 +3605,8 @@ mod tests {
             raw_native_svg: Some(sheet_raw.to_string()),
             shaded_overlays: Vec::new(),
             sub_views: Vec::new(),
+            color_style: None,
+            px_per_mm: None,
             layers: LineLayers::default(),
         };
         let sheet_mono = build_svg(&sheet_snap, &vis, 1.0, 1920.0, 1080.0, false);
@@ -3119,6 +3620,100 @@ mod tests {
         assert!(sheet_col.contains("stroke=\"#3865CC\""));
         assert!(sheet_col.contains("stroke=\"#A3FE8A\""));
         assert!(sheet_col.find("id=\"01_Silhouette\"").unwrap() < sheet_col.find("id=\"02_Sharp_Edges\"").unwrap());
+
+        // Verify optional outer silhouette solid fill & independent per-category custom line colors
+        let mut vis_fill = LayerVisibility::default();
+        vis_fill.silhouette_fill = Some([147, 197, 253]); // #93C5FD
+        vis_fill.silhouette_color = [239, 68, 68]; // #EF4444
+        vis_fill.visible_color = [37, 99, 235]; // #2563EB
+        vis_fill.smooth_color = [16, 185, 129]; // #10B981
+        let svg_filled = build_svg(&snap, &vis_fill, 1.0, 1920.0, 1080.0, false);
+        assert!(svg_filled.contains("id=\"01_Silhouette\" fill=\"#93C5FD\" stroke=\"#EF4444\""), "regular SVG should apply silhouette fill + custom color");
+        assert!(svg_filled.contains("id=\"02_Sharp_Edges\" fill=\"none\" stroke=\"#2563EB\""), "regular SVG should apply visible custom color");
+        assert!(svg_filled.contains("id=\"03_Smooth_Tangent\" fill=\"none\" stroke=\"#10B981\""), "regular SVG should apply smooth custom color");
+        let sheet_filled = build_svg(&sheet_snap, &vis_fill, 1.0, 1920.0, 1080.0, false);
+        assert!(sheet_filled.contains("id=\"01_Silhouette\" fill=\"#93C5FD\""), "2D sheet SVG should apply silhouette fill");
+        assert!(sheet_filled.contains("stroke=\"#EF4444\""), "2D sheet SVG should apply silhouette custom stroke color");
+        assert!(sheet_filled.contains("stroke=\"#2563EB\""), "2D sheet SVG should apply visible custom stroke color");
+        assert!(sheet_filled.contains("stroke=\"#10B981\""), "2D sheet SVG should apply smooth custom stroke color");
+        let js_filled = build_affinity_js(&snap, &vis_fill, 1.0, 1920.0, 1080.0, None, false);
+        assert!(js_filled.contains("\"fillRgba\":[147,197,253,255]"), "Affinity JS should include silhouette fillRgba");
+        assert!(js_filled.contains("[239,68,68,255]"), "Affinity JS should include custom silhouette stroke color");
+        assert!(js_filled.contains("[37,99,235,255]"), "Affinity JS should include custom visible stroke color");
+        assert!(js_filled.contains("[16,185,129,255]"), "Affinity JS should include custom smooth stroke color");
+        assert!(js_filled.contains("PolyCurveNodeDefinition.create(poly, shapeFill, strokeFill"));
+
+        // Verify 6 recent + 6 favorite + custom preset save/apply + JSON round-trip
+        let mut opts_p = HiddenLineOptions::default();
+        for i in 0..8u8 {
+            opts_p.push_recent_fill_color([i * 10, i * 12, i * 15]);
+        }
+        assert_eq!(opts_p.recent_fill_colors.len(), 6);
+        assert_eq!(opts_p.recent_fill_colors[0], [70, 84, 105]);
+
+        opts_p.favorite_fill_colors.clear();
+        for i in 0..8u8 {
+            assert!(opts_p.toggle_favorite_fill_color([i, i + 1, i + 2]));
+        }
+        assert_eq!(opts_p.favorite_fill_colors.len(), 6);
+        assert!(!opts_p.toggle_favorite_fill_color([7, 8, 9]));
+        assert_eq!(opts_p.favorite_fill_colors.len(), 5);
+
+        opts_p.visible_color = [30, 60, 90];
+        opts_p.silhouette_color = [15, 25, 35];
+        opts_p.smooth_color = [80, 90, 100];
+        opts_p.silhouette_fill_enabled = true;
+        opts_p.silhouette_fill_color = [242, 184, 216];
+        opts_p.save_custom_preset("说明书蓝".to_string(), 2);
+        let prefs_json = serde_json::to_string(&opts_p.to_style_prefs()).unwrap();
+        let restored: StyleColorPrefs = serde_json::from_str(&prefs_json).unwrap();
+        let mut opts_r = HiddenLineOptions::default();
+        opts_r.apply_style_prefs(&restored);
+        assert_eq!(opts_r.custom_presets.len(), 1);
+        opts_r.visible_color = [0, 0, 0];
+        opts_r.silhouette_fill_enabled = false;
+        assert_eq!(opts_r.apply_custom_preset(0), Some(2));
+        assert_eq!(opts_r.visible_color, [30, 60, 90]);
+        assert!(opts_r.silhouette_fill_enabled);
+        assert_eq!(opts_r.silhouette_fill_color, [242, 184, 216]);
+
+        // Verify per-snapshot independent color styles in batch SVG & batch Affinity JS
+        let mut s1 = snap.clone();
+        s1.id = "s1".to_string();
+        s1.color_style = Some(SnapshotColorStyle {
+            light_bg: true,
+            canvas_bg_mode: Some(1),
+            use_colors: false,
+            visible_color: [20, 40, 60],
+            silhouette_color: [200, 10, 20],
+            smooth_color: [30, 50, 70],
+            dark_visible_color: default_dark_visible_color(),
+            dark_silhouette_color: default_dark_silhouette_color(),
+            dark_smooth_color: default_dark_smooth_color(),
+            silhouette_fill_enabled: true,
+            silhouette_fill_color: [242, 184, 216], // #F2B8D8
+        });
+        let mut s2 = snap.clone();
+        s2.id = "s2".to_string();
+        s2.color_style = Some(SnapshotColorStyle {
+            light_bg: true,
+            canvas_bg_mode: Some(2),
+            use_colors: false,
+            visible_color: [10, 120, 30],
+            silhouette_color: [15, 25, 210],
+            smooth_color: [40, 80, 120],
+            dark_visible_color: default_dark_visible_color(),
+            dark_silhouette_color: default_dark_silhouette_color(),
+            dark_smooth_color: default_dark_smooth_color(),
+            silhouette_fill_enabled: true,
+            silhouette_fill_color: [147, 197, 253], // #93C5FD
+        });
+        let batch_svg_ind = build_svg_batch(&[s1.clone(), s2.clone()], &LayerVisibility::default(), 1.0, 1920.0, 1080.0, false);
+        assert!(batch_svg_ind.contains("fill=\"#F2B8D8\" stroke=\"#C80A14\""), "snapshot 1 should export its own pink fill + red silhouette");
+        assert!(batch_svg_ind.contains("fill=\"#93C5FD\" stroke=\"#0F19D2\""), "snapshot 2 should export its own blue fill + blue silhouette");
+        let batch_js_ind = build_affinity_batch_js(&[s1, s2], &LayerVisibility::default(), 1.0, 1920.0, 1080.0, None, false);
+        assert!(batch_js_ind.contains("[242,184,216,255]"), "Affinity batch should preserve snapshot 1 fill");
+        assert!(batch_js_ind.contains("[147,197,253,255]"), "Affinity batch should preserve snapshot 2 fill");
     }
 
     #[test]
@@ -3273,7 +3868,7 @@ mod tests {
             *smooth_hist.entry(k).or_insert(0) += 1;
         }
 
-        let vis = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false };
+        let vis = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false, ..LayerVisibility::default() };
         let svg_mono = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, false);
         let svg_col = build_svg(&snap, &vis, 1.0, 1920.0, 1080.0, true);
         let js_mono = build_affinity_js(&snap, &vis, 1.0, 1920.0, 1080.0, None, false);
@@ -3446,6 +4041,7 @@ mod tests {
             sharp: true,
             smooth: true,
             hidden: false,
+            ..LayerVisibility::default()
         };
         let svg_clean = build_svg(&snap, &vis_no_hidden, 1.0, 1600.0, 900.0, false);
         let svg_full = build_svg(&snap, &LayerVisibility::default(), 1.0, 1600.0, 900.0, false);
@@ -3497,7 +4093,7 @@ mod tests {
         assert!(raw_len > 200, "raw_native_svg too small");
         assert!(snap.layers.total_polylines() > 10, "parsed polylines too few");
         let out_svg = PathBuf::from(r"C:\Users\iwang\.gemini\antigravity\scratch\plastiline-rs\screenshots\live_native_hlr_v11.svg");
-        let vis_no_hid = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false };
+        let vis_no_hid = LayerVisibility { silhouette: true, sharp: true, smooth: true, hidden: false, ..LayerVisibility::default() };
         let styled = build_svg(&snap, &vis_no_hid, 1.0, 1600.0, 900.0, false);
         fs::write(&out_svg, &styled).expect("write native svg failed");
         println!("Wrote styled native SVG ({} B) -> {:?}", styled.len(), out_svg);
@@ -3626,5 +4222,38 @@ mod tests {
         fs::write(&out_svg, raw_svg).expect("write shaded_bg_v17.svg failed");
         list.insert(0, snap);
         save_snapshots(&list);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_diagnose_shaded_alignment() {
+        let mut p = crate::plasticity_mcp::PlasticityClient::new();
+        let mut opts = HiddenLineOptions::default();
+        opts.shaded_enabled = true;
+        opts.pixel_scale = 2.0;
+        let snap = p
+            .capture_native_hidden_lines(&opts, 0)
+            .expect("shaded capture failed");
+        println!("CAM: dir={:?} up={:?} target={:?} proj={}", snap.camera.direction, snap.camera.up, snap.camera.target, snap.camera.projection);
+        println!("LAYERS BOUNDS: {:?}", snap.layers.bounds());
+        println!("OVERLAYS: {}", snap.shaded_overlays.len());
+        for (i, ov) in snap.shaded_overlays.iter().enumerate() {
+            println!("  OV[{}]: bounds={:?} b64_len={}", i, ov.bounds, ov.png_b64.len());
+        }
+        if let Ok(out_dir) = std::env::var("PLASTILINE_TEST_OUT") {
+            let dir = PathBuf::from(out_dir);
+            let _ = fs::create_dir_all(&dir);
+            if let Some(ref raw) = snap.raw_native_svg {
+                fs::write(dir.join("shaded_raw.svg"), raw).unwrap();
+            }
+            let mapped = map_to_canvas(&snap.layers, 1000.0, 700.0, 8.0);
+            let json_out = serde_json::json!({
+                "layers_bounds": snap.layers.bounds(),
+                "overlays": snap.shaded_overlays,
+                "silhouette": mapped.silhouette,
+                "sharp": mapped.sharp.iter().take(400).collect::<Vec<_>>(),
+            });
+            fs::write(dir.join("shaded_diag.json"), serde_json::to_string(&json_out).unwrap()).unwrap();
+        }
     }
 }

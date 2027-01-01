@@ -1279,6 +1279,8 @@ return {
             raw_native_svg: Some(raw_svg),
             shaded_overlays: Vec::new(),
             sub_views: Vec::new(),
+            color_style: None,
+            px_per_mm: None,
             layers,
         })
     }
@@ -1547,6 +1549,8 @@ return {
             raw_native_svg: None,
             shaded_overlays: Vec::new(),
             sub_views: Vec::new(),
+            color_style: None,
+            px_per_mm: None,
             layers,
         })
     }
@@ -1908,6 +1912,8 @@ return {
         let mm = (day_secs % 3600) / 60;
         let ss = day_secs % 60;
 
+        let px_per_mm = val.pointer("/meta/pxPerMm").and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 1e-9);
+
         Ok(LineArtSnapshot {
             id: format!("snap_{}_{}", dur.as_millis(), snapshot_index),
             name: format!("线稿 #{} · {}", snapshot_index, view_label),
@@ -1921,6 +1927,8 @@ return {
             raw_native_svg,
             shaded_overlays,
             sub_views,
+            color_style: None,
+            px_per_mm,
             layers,
         })
     }
@@ -2195,6 +2203,8 @@ return {
             raw_native_svg: Some(rebuilt_svg),
             shaded_overlays: Vec::new(),
             sub_views,
+            color_style: None,
+            px_per_mm: None,
             layers,
         })
     }
@@ -3351,17 +3361,18 @@ for (const vt of viewTasks) {
     if (Number.isFinite(vMinX) && vMaxX > vMinX && vMaxY > vMinY) {
       const bw = vMaxX - vMinX, bh = vMaxY - vMinY;
       const scale = Math.max(0.5, Math.min(4.0, CONFIG.shaded.pixelScale || 1.5));
-      const baseMax = viewTasks.length > 1 ? 520 : 960;
+      const baseMax = viewTasks.length > 1 ? 560 : 1024;
       const targetMax = Math.min(2048, Math.round(baseMax * (scale * 0.5)));
       const aspectV = bw / bh;
       const capW = Math.max(64, Math.round(aspectV >= 1 ? targetMax : targetMax * aspectV));
       const capH = Math.max(64, Math.round(aspectV >= 1 ? targetMax / aspectV : targetMax));
+      const modelCenter = [(gMinX + gMaxX) * 0.5, (gMinY + gMaxY) * 0.5, (gMinZ + gMaxZ) * 0.5];
       try {
         capture({
           bodies: bodyIds,
-          camera: { direction: vt.dir, up: vt.up, target: vt.target },
+          camera: { direction: vt.dir, up: vt.up, target: modelCenter },
           projection: "orthographic",
-          margin: 0.0,
+          margin: 0.06,
           width: capW,
           height: capH,
           background: "transparent",
@@ -3438,6 +3449,7 @@ return {
     edgeCount,
     selectionMode,
     svgH: H,
+    pxPerMm: viewTasks.length > 0 ? (viewTasks[0].pxScale / viewTasks[0].S) / 1000.0 : null,
     bboxMm: [
       +((gMaxX - gMinX) * 1000).toFixed(2),
       +((gMaxY - gMinY) * 1000).toFixed(2),

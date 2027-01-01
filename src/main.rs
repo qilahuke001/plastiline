@@ -9,8 +9,9 @@ mod ui_widgets;
 use affinity_mcp::AffinityClient;
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, Pos2, Rect, RichText, Rounding, Sense, Stroke, Vec2};
 use lineart::{
-    build_svg, load_snapshots, map_to_canvas, save_snapshots, CameraState, HiddenLineOptions,
-    LayerVisibility, LineArtSnapshot, LineLayers,
+    build_svg, load_snapshots, load_style_prefs, map_to_canvas, save_snapshots, save_style_prefs,
+    CameraState, HiddenLineOptions, LayerVisibility, LineArtSnapshot, LineLayers,
+    SnapshotColorStyle,
 };
 use plasticity_mcp::PlasticityClient;
 use std::collections::{HashMap, HashSet};
@@ -39,15 +40,15 @@ struct UiPalette {
 impl UiPalette {
     fn dark() -> Self {
         Self {
-            app: Color32::from_rgb(13, 14, 16),
-            titlebar: Color32::from_rgb(17, 18, 21),
-            canvas_dark: Color32::from_rgb(6, 7, 9),
-            card: Color32::from_rgb(21, 22, 26),
-            well: Color32::from_rgb(14, 15, 18),
+            app: Color32::from_rgb(12, 13, 16),
+            titlebar: Color32::from_rgb(12, 13, 16),
+            canvas_dark: Color32::from_rgb(8, 9, 12),
+            card: Color32::from_rgb(23, 24, 30),
+            well: Color32::from_rgb(15, 16, 20),
             pill_active: Color32::from_rgb(46, 49, 58),
             border: Color32::from_rgb(38, 41, 48),
             text_primary: Color32::from_rgb(236, 238, 244),
-            text_muted: Color32::from_rgb(134, 139, 150),
+            text_muted: Color32::from_rgb(138, 144, 158),
         }
     }
 
@@ -154,6 +155,7 @@ struct PlastiLineApp {
     weight_scale: f32,
     camera_sync_enabled: bool,
     paper_light_bg: bool,
+    canvas_bg_mode: u8, // 0 = Dark (#08090C), 1 = Light Gray (#DCE0E8), 2 = Mid Gray (#B3B3B3)
 
     // Canvas pan/zoom
     zoom: f32,
@@ -169,6 +171,8 @@ struct PlastiLineApp {
     last_geom_sig: u64,
     pending_preview_at: Option<Instant>,
     shaded_tex_cache: HashMap<String, Vec<(egui::TextureHandle, [f64; 4])>>,
+    pending_recent_fill_color: Option<([u8; 3], Instant)>,
+    pending_style_save_at: Option<Instant>,
 }
 
 impl PlastiLineApp {
@@ -339,7 +343,22 @@ impl PlastiLineApp {
 
         let _ = cmd_tx.send(WorkerCmd::CheckHealth);
 
-        let hlr_opts = HiddenLineOptions::default();
+        let mut hlr_opts = HiddenLineOptions::default();
+        hlr_opts.apply_style_prefs(&load_style_prefs());
+        let mut initial_bg_mode: u8 = if start_light || hlr_opts.silhouette_fill_enabled { 1 } else { 0 };
+        if let Some(st) = selected_idx.and_then(|i| snapshots.get(i)).and_then(|s| s.color_style.clone()) {
+            hlr_opts.use_colors = st.use_colors;
+            hlr_opts.visible_color = st.visible_color;
+            hlr_opts.silhouette_color = st.silhouette_color;
+            hlr_opts.smooth_color = st.smooth_color;
+            hlr_opts.dark_visible_color = st.dark_visible_color;
+            hlr_opts.dark_silhouette_color = st.dark_silhouette_color;
+            hlr_opts.dark_smooth_color = st.dark_smooth_color;
+            hlr_opts.silhouette_fill_enabled = st.silhouette_fill_enabled;
+            hlr_opts.silhouette_fill_color = st.silhouette_fill_color;
+            initial_bg_mode = st.bg_mode();
+        }
+        let initial_light_bg = initial_bg_mode != 0;
         let last_geom_sig = hlr_geom_signature(&hlr_opts);
 
         Self {
@@ -375,7 +394,8 @@ impl PlastiLineApp {
             vis: LayerVisibility::default(),
             weight_scale: 1.0,
             camera_sync_enabled: true,
-            paper_light_bg: start_light,
+            paper_light_bg: initial_light_bg,
+            canvas_bg_mode: initial_bg_mode,
             zoom: 1.0,
             pan: Vec2::ZERO,
             ui_scale: 1.0,
@@ -387,6 +407,8 @@ impl PlastiLineApp {
             last_geom_sig,
             pending_preview_at: None,
             shaded_tex_cache: HashMap::new(),
+            pending_recent_fill_color: None,
+            pending_style_save_at: None,
         }
     }
 
@@ -411,7 +433,8 @@ impl PlastiLineApp {
                 WorkerEvent::Captured(res) => {
                     self.busy = false;
                     match res {
-                        Ok(snap) => {
+                        Ok(mut snap) => {
+                            snap.color_style = Some(self.current_color_style());
                             let disp_name = display_snap_name(&snap.name, self.is_zh);
                             let msg = if self.is_zh {
                                 let scope = match snap.selection_mode.as_str() {
@@ -520,6 +543,7 @@ impl PlastiLineApp {
         }
         self.live_preview = None;
         self.selected_idx = Some(idx);
+        self.load_style_from_snapshot(idx);
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         if force_sync || self.camera_sync_enabled {
@@ -547,6 +571,9 @@ impl PlastiLineApp {
             } else if sel > idx {
                 self.selected_idx = Some(sel - 1);
             }
+        }
+        if let Some(sel) = self.selected_idx {
+            self.load_style_from_snapshot(sel);
         }
         let disp = display_snap_name(&removed.name, self.is_zh);
         self.status_msg = if self.is_zh {
@@ -634,6 +661,7 @@ impl PlastiLineApp {
                 } else {
                     format!("Saved {} to gallery ({} paths)", disp, snap.layers.total_polylines())
                 };
+                snap.color_style = Some(self.current_color_style());
                 self.snapshots.insert(0, snap);
                 self.selected_idx = Some(0);
                 save_snapshots(&self.snapshots);
@@ -706,15 +734,80 @@ impl PlastiLineApp {
         self.status_is_error = false;
         let _ = self.cmd_tx.send(WorkerCmd::ExportAffinity {
             snapshots: targets,
-            vis: LayerVisibility {
-                silhouette: self.vis.silhouette,
-                sharp: self.vis.sharp,
-                smooth: self.vis.smooth,
-                hidden: self.vis.hidden,
-            },
+            vis: self.effective_vis(),
             weight_scale: self.weight_scale as f64,
             use_colors: self.hlr_opts.use_colors,
         });
+    }
+
+    fn set_canvas_bg_mode(&mut self, mode: u8) {
+        // Two modes only: 0 = Dark (#08090C), 1 = Light Gray (#DCE0E8)
+        self.canvas_bg_mode = if mode == 0 { 0 } else { 1 };
+        self.paper_light_bg = self.canvas_bg_mode != 0;
+    }
+
+    fn current_color_style(&self) -> SnapshotColorStyle {
+        SnapshotColorStyle {
+            light_bg: self.paper_light_bg,
+            canvas_bg_mode: Some(self.canvas_bg_mode),
+            use_colors: self.hlr_opts.use_colors,
+            visible_color: self.hlr_opts.visible_color,
+            silhouette_color: self.hlr_opts.silhouette_color,
+            smooth_color: self.hlr_opts.smooth_color,
+            dark_visible_color: self.hlr_opts.dark_visible_color,
+            dark_silhouette_color: self.hlr_opts.dark_silhouette_color,
+            dark_smooth_color: self.hlr_opts.dark_smooth_color,
+            silhouette_fill_enabled: self.hlr_opts.silhouette_fill_enabled,
+            silhouette_fill_color: self.hlr_opts.silhouette_fill_color,
+        }
+    }
+
+    fn save_style_to_selected_snapshot(&mut self) {
+        if self.live_preview.is_some() {
+            return;
+        }
+        if let Some(idx) = self.selected_idx {
+            let st = self.current_color_style();
+            if let Some(snap) = self.snapshots.get_mut(idx) {
+                snap.color_style = Some(st);
+                save_snapshots(&self.snapshots);
+            }
+        }
+    }
+
+    fn load_style_from_snapshot(&mut self, idx: usize) {
+        if let Some(st) = self.snapshots.get(idx).and_then(|s| s.color_style.clone()) {
+            self.set_canvas_bg_mode(st.bg_mode());
+            self.hlr_opts.use_colors = st.use_colors;
+            self.hlr_opts.visible_color = st.visible_color;
+            self.hlr_opts.silhouette_color = st.silhouette_color;
+            self.hlr_opts.smooth_color = st.smooth_color;
+            self.hlr_opts.dark_visible_color = st.dark_visible_color;
+            self.hlr_opts.dark_silhouette_color = st.dark_silhouette_color;
+            self.hlr_opts.dark_smooth_color = st.dark_smooth_color;
+            self.hlr_opts.silhouette_fill_enabled = st.silhouette_fill_enabled;
+            self.hlr_opts.silhouette_fill_color = st.silhouette_fill_color;
+        }
+    }
+
+    fn effective_vis(&self) -> LayerVisibility {
+        LayerVisibility {
+            silhouette: self.vis.silhouette,
+            sharp: self.vis.sharp,
+            smooth: self.vis.smooth,
+            hidden: self.vis.hidden,
+            silhouette_fill: if self.hlr_opts.silhouette_fill_enabled {
+                Some(self.hlr_opts.silhouette_fill_color)
+            } else {
+                None
+            },
+            visible_color: self.hlr_opts.visible_color,
+            silhouette_color: self.hlr_opts.silhouette_color,
+            smooth_color: self.hlr_opts.smooth_color,
+            visible_stroke: self.hlr_opts.visible_stroke as f64,
+            silhouette_stroke: self.hlr_opts.silhouette_stroke as f64,
+            hidden_stroke: self.hlr_opts.hidden_stroke as f64,
+        }
     }
 
     fn export_local_svg(&mut self) {
@@ -735,10 +828,11 @@ impl PlastiLineApp {
             .unwrap_or_else(|_| std::path::PathBuf::from("."));
         let mut ok_count = 0usize;
         let mut last_name = String::new();
+        let eff_vis = self.effective_vis();
         for snap in &targets {
             let svg = build_svg(
                 snap,
-                &self.vis,
+                &eff_vis,
                 self.weight_scale as f64,
                 1920.0,
                 1080.0,
@@ -784,10 +878,11 @@ impl PlastiLineApp {
         let zh = self.is_zh;
         egui::TopBottomPanel::top("custom_titlebar")
             .exact_height(44.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(pal.titlebar)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .stroke(Stroke::NONE)
                     .inner_margin(egui::Margin::symmetric(14.0, 0.0)),
             )
             .show(ctx, |ui| {
@@ -888,7 +983,7 @@ impl PlastiLineApp {
                         .clicked()
                         {
                             self.light_theme = !self.light_theme;
-                            self.paper_light_bg = self.light_theme;
+                            self.set_canvas_bg_mode(if self.light_theme { 1 } else { 0 });
                             apply_ui_theme(ctx, self.light_theme);
                         }
                         ui.add_space(3.0);
@@ -953,8 +1048,8 @@ impl PlastiLineApp {
         let zh = self.is_zh;
         egui::Frame::none()
             .fill(pal.card)
-            .rounding(Rounding::same(12.0_f32))
-            .stroke(Stroke::new(1.0_f32, pal.border))
+            .rounding(Rounding::same(14.0_f32))
+            .stroke(Stroke::NONE)
             .inner_margin(egui::Margin::same(10.0))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1144,20 +1239,31 @@ impl PlastiLineApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for (idx, snap) in self.snapshots.iter().enumerate() {
+                        let scroll_w = (ui.available_width() - 6.0).max(120.0);
+                        let cols = if scroll_w >= 320.0 { 2 } else { 1 };
+                        let gap = 8.0_f32;
+                        let cell_w = if cols == 2 {
+                            ((scroll_w - gap) * 0.5).floor().max(110.0)
+                        } else {
+                            scroll_w
+                        };
+
+                        let mut render_card = |ui: &mut egui::Ui, idx: usize, snap: &LineArtSnapshot| {
                             let is_sel = self.selected_idx == Some(idx);
                             let is_checked = self.checked_ids.contains(&snap.id);
-                            let border = if is_checked {
+                            let border = if is_checked && is_sel {
+                                Stroke::new(1.8_f32, ACCENT_AMBER)
+                            } else if is_checked {
                                 Stroke::new(1.5_f32, ACCENT_PURPLE)
                             } else if is_sel {
                                 Stroke::new(1.5_f32, ACCENT_AMBER)
                             } else {
-                                Stroke::new(1.0_f32, pal.border)
+                                Stroke::NONE
                             };
                             let fill = if is_checked {
                                 if self.light_theme { Color32::from_rgb(238, 232, 255) } else { Color32::from_rgb(30, 25, 42) }
                             } else if is_sel {
-                                if self.light_theme { Color32::from_rgb(245, 240, 230) } else { Color32::from_rgb(28, 30, 36) }
+                                if self.light_theme { Color32::from_rgb(245, 240, 230) } else { Color32::from_rgb(28, 30, 38) }
                             } else {
                                 pal.well
                             };
@@ -1166,10 +1272,11 @@ impl PlastiLineApp {
                             ui.push_id(&snap.id, |ui| {
                                 egui::Frame::none()
                                     .fill(fill)
-                                    .rounding(Rounding::same(9.0_f32))
+                                    .rounding(Rounding::same(10.0_f32))
                                     .stroke(border)
                                     .inner_margin(egui::Margin::same(8.0))
                                     .show(ui, |ui| {
+                                        ui.set_width((cell_w - 16.0).max(80.0));
                                         let card_inner_w = ui.available_width();
                                         // Top row: [optional checkbox] + Truncated Name + fixed right × delete button (zero overlap!)
                                         ui.horizontal(|ui| {
@@ -1252,25 +1359,48 @@ impl PlastiLineApp {
 
                                         ui.add_space(4.0);
 
-                                        // Mini vector thumbnail (scales smoothly with sidebar width)
+                                        // Mini vector thumbnail (generous fill ratio + crisp fine strokes)
                                         let thumb_w = ui.available_width();
-                                        let thumb_h = (thumb_w * 0.46).clamp(54.0, 180.0);
+                                        let thumb_h = if cols == 2 {
+                                            (thumb_w * 0.66).clamp(76.0, 148.0)
+                                        } else {
+                                            (thumb_w * 0.56).clamp(72.0, 195.0)
+                                        };
                                         let thumb_size = Vec2::new(thumb_w, thumb_h);
                                         let (rect, resp) = ui.allocate_exact_size(thumb_size, Sense::click());
                                         let painter = ui.painter_at(rect);
+                                        let (thumb_light_bg, thumb_opts_opt) = if let Some(ref st) = snap.color_style {
+                                            let mut o = HiddenLineOptions::default();
+                                            o.use_colors = st.use_colors;
+                                            o.visible_color = st.visible_color;
+                                            o.silhouette_color = st.silhouette_color;
+                                            o.smooth_color = st.smooth_color;
+                                            o.dark_visible_color = st.dark_visible_color;
+                                            o.dark_silhouette_color = st.dark_silhouette_color;
+                                            o.dark_smooth_color = st.dark_smooth_color;
+                                            o.silhouette_fill_enabled = st.silhouette_fill_enabled;
+                                            o.silhouette_fill_color = st.silhouette_fill_color;
+                                            (st.bg_mode() != 0, Some(o))
+                                        } else {
+                                            (self.light_theme, None)
+                                        };
                                         painter.rect_filled(
                                             rect,
                                             Rounding::same(6.0_f32),
-                                            if self.light_theme { Color32::from_rgb(252, 253, 255) } else { Color32::from_rgb(8, 9, 12) },
+                                            if thumb_light_bg {
+                                                Color32::from_rgb(220, 224, 232)
+                                            } else {
+                                                Color32::from_rgb(8, 9, 12)
+                                            },
                                         );
                                         paint_line_layers(
                                             &painter,
-                                            rect.shrink(6.0),
+                                            rect.shrink(1.5),
                                             &snap.layers,
                                             &self.vis,
-                                            self.light_theme,
-                                            0.75,
-                                            None,
+                                            thumb_light_bg,
+                                            0.45,
+                                            thumb_opts_opt.as_ref(),
                                         );
                                         if resp.double_clicked() {
                                             dblclick_sync = Some(idx);
@@ -1337,7 +1467,47 @@ impl PlastiLineApp {
                                         });
                                     });
                             });
-                            ui.add_space(8.0);
+                        };
+
+                        if cols == 2 {
+                            let mut i = 0;
+                            while i < self.snapshots.len() {
+                                ui.horizontal_top(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(cell_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_max_width(cell_w);
+                                            render_card(ui, i, &self.snapshots[i]);
+                                        },
+                                    );
+                                    if i + 1 < self.snapshots.len() {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(cell_w, 0.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_max_width(cell_w);
+                                                render_card(ui, i + 1, &self.snapshots[i + 1]);
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_space(gap);
+                                i += 2;
+                            }
+                        } else {
+                            for (idx, snap) in self.snapshots.iter().enumerate() {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(cell_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_max_width(cell_w);
+                                        render_card(ui, idx, snap);
+                                    },
+                                );
+                                ui.add_space(gap);
+                            }
                         }
                     });
 
@@ -1349,8 +1519,15 @@ impl PlastiLineApp {
                     if !self.checked_ids.remove(&cid) {
                         self.checked_ids.insert(cid.clone());
                         if let Some(pos) = self.snapshots.iter().position(|s| s.id == cid) {
+                            self.live_preview = None;
                             self.selected_idx = Some(pos);
+                            self.load_style_from_snapshot(pos);
                         }
+                    } else if let Some(pos) = self.snapshots.iter().position(|s| s.id == cid) {
+                        // Even when unchecking, keep preview & its saved color synced if user clicked it
+                        self.live_preview = None;
+                        self.selected_idx = Some(pos);
+                        self.load_style_from_snapshot(pos);
                     }
                 } else if let Some(s) = click_select {
                     self.select_snapshot(s, false);
@@ -1362,14 +1539,14 @@ impl PlastiLineApp {
         let pal = self.palette();
         let zh = self.is_zh;
         let bg = if self.paper_light_bg {
-            Color32::from_rgb(248, 249, 251)
+            Color32::from_rgb(220, 224, 232) // Soft eye-care light gray canvas
         } else {
             pal.canvas_dark
         };
         egui::Frame::none()
             .fill(bg)
-            .rounding(Rounding::same(12.0_f32))
-            .stroke(Stroke::new(1.0_f32, pal.border))
+            .rounding(Rounding::same(14.0_f32))
+            .stroke(Stroke::NONE)
             .inner_margin(egui::Margin::same(12.0))
             .show(ui, |ui| {
                 let full_rect = ui.available_rect_before_wrap();
@@ -1581,16 +1758,17 @@ impl PlastiLineApp {
                         if compact_icon_pill(
                             ui,
                             Some(if self.paper_light_bg { IconKind::Sun } else { IconKind::Moon }),
-                            if self.paper_light_bg { tr(zh, "纸白", "Paper") } else { tr(zh, "深色", "Dark") },
+                            if self.paper_light_bg { tr(zh, "浅灰", "Light") } else { tr(zh, "深色", "Dark") },
                             pill_fg,
                             pill_bg,
                             Some(pal.border),
                             24.0,
                         )
-                        .on_hover_text(tr(zh, "切换预览画布明暗底色", "Toggle Preview Canvas Background"))
+                        .on_hover_text(tr(zh, "切换预览背景：深色 / 浅灰", "Toggle canvas background: Dark / Light Gray"))
                         .clicked()
                         {
-                            self.paper_light_bg = !self.paper_light_bg;
+                            self.set_canvas_bg_mode(if self.paper_light_bg { 0 } else { 1 });
+                            self.save_style_to_selected_snapshot();
                         }
                     });
                 });
@@ -1619,8 +1797,8 @@ impl PlastiLineApp {
                 |ui| {
                     egui::Frame::none()
                         .fill(pal.card)
-                        .rounding(Rounding::same(12.0_f32))
-                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(14.0_f32))
+                        .stroke(Stroke::NONE)
                         .inner_margin(egui::Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -1658,7 +1836,15 @@ impl PlastiLineApp {
                                 .id_source("right_upper_scroll")
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    egui::Frame::none()
+                                        .inner_margin(egui::Margin {
+                                            left: 0.0,
+                                            right: 6.0,
+                                            top: 4.0,
+                                            bottom: 6.0,
+                                        })
+                                        .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 7.0;
 
                                     // Panel Title: 导出消隐线稿 (SVG) / EXPORT SVG HIDDEN LINE
                                     let hdr_avail = ui.available_width();
@@ -1754,22 +1940,436 @@ impl PlastiLineApp {
                                     }
                                     hlr_divider(ui);
 
-                                    // ── 2. STYLE / 线条样式 ──
+                                    // ── 2. STYLE / 线条样式 (Proposal A: Unified single-box capsules [swatch | width]) ──
                                     hlr_section_header(ui, tr(zh, "线条样式", "STYLE"), &mut self.sec_style, None);
                                     if self.sec_style {
-                                        hlr_num_row_3(
-                                            ui,
-                                            (tr(zh, "可见线宽", "Visible stroke"), &mut self.hlr_opts.visible_stroke, 0.0..=10.0, 0.05, 2),
-                                            (tr(zh, "外轮廓", "Silhouette"), &mut self.hlr_opts.silhouette_stroke, 0.0..=10.0, 0.05, 2),
-                                            (tr(zh, "圆角线", "Smooth"), &mut self.hlr_opts.smooth_stroke, 0.0..=10.0, 0.05, 2),
-                                        );
+                                        let is_light_canvas = self.paper_light_bg;
+                                        let mut status_notice: Option<String> = None;
+                                        let mut color_dirty = false;
+                                        let w_total = ui.available_width();
+                                        let gap = 6.0_f32;
+                                        let cw = ((w_total - gap * 2.0) / 3.0).max(58.0);
+                                        let dark = ui.visuals().dark_mode;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            let items: [(&str, &mut f32, &mut [u8; 3]); 3] = if is_light_canvas {
+                                                [
+                                                    (tr(zh, "可见线", "Visible"), &mut self.hlr_opts.visible_stroke, &mut self.hlr_opts.visible_color),
+                                                    (tr(zh, "外轮廓", "Silhouette"), &mut self.hlr_opts.silhouette_stroke, &mut self.hlr_opts.silhouette_color),
+                                                    (tr(zh, "圆角线", "Smooth"), &mut self.hlr_opts.smooth_stroke, &mut self.hlr_opts.smooth_color),
+                                                ]
+                                            } else {
+                                                [
+                                                    (tr(zh, "可见线", "Visible"), &mut self.hlr_opts.visible_stroke, &mut self.hlr_opts.dark_visible_color),
+                                                    (tr(zh, "外轮廓", "Silhouette"), &mut self.hlr_opts.silhouette_stroke, &mut self.hlr_opts.dark_silhouette_color),
+                                                    (tr(zh, "圆角线", "Smooth"), &mut self.hlr_opts.smooth_stroke, &mut self.hlr_opts.dark_smooth_color),
+                                                ]
+                                            };
+                                            for (ci, (lbl, val_ref, col_ref)) in items.into_iter().enumerate() {
+                                                ui.vertical(|ui| {
+                                                    ui.set_width(cw);
+                                                    ui.add(egui::Label::new(RichText::new(lbl).size(10.5).color(pal.text_muted)).truncate());
+                                                    ui.add_space(2.0);
+                                                    egui::Frame::none()
+                                                        .fill(if dark { BG_WELL } else { Color32::from_rgb(241, 244, 249) })
+                                                        .rounding(Rounding::same(8.0_f32))
+                                                        .stroke(Stroke::new(1.0_f32, if dark { Color32::from_rgb(44, 48, 58) } else { Color32::from_rgb(206, 212, 224) }))
+                                                        .inner_margin(egui::Margin::symmetric(5.0, 4.0))
+                                                        .show(ui, |ui| {
+                                                            let inner_w = (cw - 10.0).max(40.0);
+                                                            ui.set_min_size(Vec2::new(inner_w, 20.0));
+                                                            ui.set_max_size(Vec2::new(inner_w, 20.0));
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                                let (changed, note) = color_swatch_with_hex_popup(
+                                                                    ui,
+                                                                    format!("line_col_{}_{}", is_light_canvas as u8, ci),
+                                                                    col_ref,
+                                                                    Vec2::new(20.0, 20.0),
+                                                                    zh,
+                                                                );
+                                                                if changed {
+                                                                    color_dirty = true;
+                                                                }
+                                                                if let Some(n) = note {
+                                                                    status_notice = Some(n);
+                                                                }
+                                                                let num_w = (inner_w - 24.0).max(20.0);
+                                                                ui.allocate_ui_with_layout(
+                                                                    Vec2::new(num_w, 20.0),
+                                                                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                                                    |ui| {
+                                                                        ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                                                                        ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                                                                        ui.visuals_mut().widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+                                                                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                                                                        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+                                                                        ui.add(
+                                                                            egui::DragValue::new(val_ref)
+                                                                                .range(0.0..=10.0)
+                                                                                .speed(0.05)
+                                                                                .fixed_decimals(2),
+                                                                        );
+                                                                    },
+                                                                );
+                                                            });
+                                                        });
+                                                });
+                                            }
+                                        });
+                                        if color_dirty {
+                                            self.pending_style_save_at = Some(Instant::now() + Duration::from_millis(450));
+                                        }
+                                        if let Some(n) = status_notice {
+                                            self.status_msg = n;
+                                            self.status_is_error = false;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            let mode_hint = if self.paper_light_bg {
+                                                tr(zh, "当前编辑：浅灰画板配色（同步导出）", "Editing: Light Gray set (used for export)")
+                                            } else {
+                                                tr(zh, "当前编辑：深色画板配色（仅预览）", "Editing: Dark Canvas set (preview only)")
+                                            };
+                                            ui.label(RichText::new(mode_hint).size(9.5).color(pal.text_muted));
+                                        });
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
                                             ui.label(RichText::new(tr(zh, "启用颜色", "Use colors")).size(11.5).color(pal.text_primary));
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let prev_uc = self.hlr_opts.use_colors;
                                                 hlr_orange_toggle(ui, &mut self.hlr_opts.use_colors);
+                                                if self.hlr_opts.use_colors != prev_uc {
+                                                    self.save_style_to_selected_snapshot();
+                                                }
                                             });
                                         });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(tr(zh, "轮廓填色", "Silhouette fill")).size(11.5).color(pal.text_primary));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let prev_on = self.hlr_opts.silhouette_fill_enabled;
+                                                hlr_orange_toggle(ui, &mut self.hlr_opts.silhouette_fill_enabled);
+                                                if self.hlr_opts.silhouette_fill_enabled != prev_on {
+                                                    if self.hlr_opts.silhouette_fill_enabled && self.canvas_bg_mode == 0 {
+                                                        self.set_canvas_bg_mode(1);
+                                                    }
+                                                    save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                    self.save_style_to_selected_snapshot();
+                                                }
+                                                ui.add_space(6.0);
+                                                let (pick_changed, pick_note) = color_swatch_with_hex_popup(
+                                                    ui,
+                                                    "sil_fill_main".to_string(),
+                                                    &mut self.hlr_opts.silhouette_fill_color,
+                                                    Vec2::new(40.0, 20.0),
+                                                    zh,
+                                                );
+                                                ui.add_space(4.0);
+                                                let hex_changed = inline_hex_input(
+                                                    ui,
+                                                    "sil_fill_inline_hex",
+                                                    &mut self.hlr_opts.silhouette_fill_color,
+                                                );
+                                                if pick_changed || hex_changed {
+                                                    if self.hlr_opts.silhouette_fill_enabled && self.canvas_bg_mode == 0 {
+                                                        self.set_canvas_bg_mode(1);
+                                                    }
+                                                    self.pending_recent_fill_color = Some((
+                                                        self.hlr_opts.silhouette_fill_color,
+                                                        Instant::now() + Duration::from_millis(450),
+                                                    ));
+                                                    self.pending_style_save_at = Some(Instant::now() + Duration::from_millis(450));
+                                                }
+                                                if let Some(n) = pick_note {
+                                                    self.status_msg = n;
+                                                    self.status_is_error = false;
+                                                }
+                                            });
+                                        });
+                                        if self.hlr_opts.silhouette_fill_enabled {
+                                            ui.add_space(6.0);
+                                            // 6 Most Recently Used fill colors
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(tr(zh, "最近使用", "Recent")).size(10.5).color(pal.text_muted));
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let recents: Vec<[u8; 3]> = self.hlr_opts.recent_fill_colors.iter().copied().take(6).collect();
+                                                    let mut picked_recent: Option<[u8; 3]> = None;
+                                                    let mut pasted_recent: Option<[u8; 3]> = None;
+                                                    let mut copied_note: Option<String> = None;
+                                                    for col in recents.into_iter().rev() {
+                                                        let active = self.hlr_opts.silhouette_fill_color == col;
+                                                        let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+                                                        let p = ui.painter();
+                                                        p.rect_filled(sw_rect, Rounding::same(4.5), Color32::from_rgb(col[0], col[1], col[2]));
+                                                        let border_col = if active {
+                                                            ACCENT_AMBER
+                                                        } else if sw_resp.hovered() {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Color32::from_rgba_unmultiplied(150, 158, 175, 130)
+                                                        };
+                                                        p.rect_stroke(sw_rect, Rounding::same(4.5), Stroke::new(if active || sw_resp.hovered() { 2.0_f32 } else { 1.0_f32 }, border_col));
+                                                        let tip = if zh {
+                                                            format!("{} · 悬停 Ctrl+C 复制 / Ctrl+V 粘贴添加", format_hex_rgb(col))
+                                                        } else {
+                                                            format!("{} · Hover Ctrl+C copy / Ctrl+V paste", format_hex_rgb(col))
+                                                        };
+                                                        let sw_resp = sw_resp.on_hover_text(tip);
+                                                        if sw_resp.clicked() {
+                                                            picked_recent = Some(col);
+                                                        }
+                                                        let (copied, pasted) = check_hover_copy_paste(ui, sw_resp.hovered(), col);
+                                                        if let Some(hx) = copied {
+                                                            copied_note = Some(if zh { format!("已复制颜色 {}", hx) } else { format!("Copied {}", hx) });
+                                                        }
+                                                        if let Some(rgb) = pasted {
+                                                            pasted_recent = Some(rgb);
+                                                        }
+                                                    }
+                                                    if let Some(col) = pasted_recent.or(picked_recent) {
+                                                        self.hlr_opts.silhouette_fill_color = col;
+                                                        if self.canvas_bg_mode == 0 {
+                                                            self.set_canvas_bg_mode(1);
+                                                        }
+                                                        self.hlr_opts.push_recent_fill_color(col);
+                                                        save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                        self.save_style_to_selected_snapshot();
+                                                        if pasted_recent.is_some() {
+                                                            self.status_msg = if zh {
+                                                                format!("已粘贴并添加颜色 {}", format_hex_rgb(col))
+                                                            } else {
+                                                                format!("Pasted color {}", format_hex_rgb(col))
+                                                            };
+                                                            self.status_is_error = false;
+                                                        }
+                                                    } else if let Some(n) = copied_note {
+                                                        self.status_msg = n;
+                                                        self.status_is_error = false;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(5.0);
+                                            // Star favorite toggle on the LEFT + 6 Favorite fill colors aligned on the right
+                                            ui.horizontal(|ui| {
+                                                let cur_col = self.hlr_opts.silhouette_fill_color;
+                                                let is_fav = self.hlr_opts.favorite_fill_colors.contains(&cur_col);
+                                                ui.label(RichText::new(tr(zh, "最喜欢", "Favorites")).size(10.5).color(pal.text_muted));
+                                                ui.add_space(4.0);
+                                                let star_btn = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(if is_fav { "★" } else { "☆" })
+                                                            .size(13.0)
+                                                            .color(if is_fav { ACCENT_AMBER } else { pal.text_muted }),
+                                                    )
+                                                    .fill(pal.well)
+                                                    .stroke(Stroke::new(1.0_f32, if is_fav { ACCENT_AMBER } else { pal.border }))
+                                                    .rounding(Rounding::same(5.0))
+                                                    .min_size(Vec2::new(22.0, 20.0)),
+                                                );
+                                                if star_btn
+                                                    .on_hover_text(tr(zh, "收藏或取消收藏当前填色（最多 6 个）", "Favorite / unfavorite current color (max 6)"))
+                                                    .clicked()
+                                                {
+                                                    self.hlr_opts.toggle_favorite_fill_color(cur_col);
+                                                    save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                }
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                                    let favs: Vec<[u8; 3]> = self.hlr_opts.favorite_fill_colors.iter().copied().take(6).collect();
+                                                    let mut picked_fav: Option<[u8; 3]> = None;
+                                                    let mut pasted_fav: Option<[u8; 3]> = None;
+                                                    let mut copied_fav_note: Option<String> = None;
+                                                    for col in favs.into_iter().rev() {
+                                                        let active = cur_col == col;
+                                                        let (sw_rect, sw_resp) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+                                                        let p = ui.painter();
+                                                        p.rect_filled(sw_rect, Rounding::same(4.5), Color32::from_rgb(col[0], col[1], col[2]));
+                                                        let border_col = if active {
+                                                            ACCENT_AMBER
+                                                        } else if sw_resp.hovered() {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Color32::from_rgba_unmultiplied(150, 158, 175, 130)
+                                                        };
+                                                        p.rect_stroke(sw_rect, Rounding::same(4.5), Stroke::new(if active || sw_resp.hovered() { 2.0_f32 } else { 1.0_f32 }, border_col));
+                                                        let tip = if zh {
+                                                            format!("{} · 悬停 Ctrl+C 复制 / Ctrl+V 粘贴收藏", format_hex_rgb(col))
+                                                        } else {
+                                                            format!("{} · Hover Ctrl+C copy / Ctrl+V paste to favorites", format_hex_rgb(col))
+                                                        };
+                                                        let sw_resp = sw_resp.on_hover_text(tip);
+                                                        if sw_resp.clicked() {
+                                                            picked_fav = Some(col);
+                                                        }
+                                                        let (copied, pasted) = check_hover_copy_paste(ui, sw_resp.hovered(), col);
+                                                        if let Some(hx) = copied {
+                                                            copied_fav_note = Some(if zh { format!("已复制颜色 {}", hx) } else { format!("Copied {}", hx) });
+                                                        }
+                                                        if let Some(rgb) = pasted {
+                                                            pasted_fav = Some(rgb);
+                                                        }
+                                                    }
+                                                    if let Some(col) = pasted_fav {
+                                                        self.hlr_opts.silhouette_fill_color = col;
+                                                        if self.canvas_bg_mode == 0 {
+                                                            self.set_canvas_bg_mode(1);
+                                                        }
+                                                        self.hlr_opts.push_recent_fill_color(col);
+                                                        if !self.hlr_opts.favorite_fill_colors.contains(&col) {
+                                                            self.hlr_opts.toggle_favorite_fill_color(col);
+                                                        }
+                                                        save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                        self.save_style_to_selected_snapshot();
+                                                        self.status_msg = if zh {
+                                                            format!("已粘贴并收藏颜色 {}", format_hex_rgb(col))
+                                                        } else {
+                                                            format!("Pasted & favorited {}", format_hex_rgb(col))
+                                                        };
+                                                        self.status_is_error = false;
+                                                    } else if let Some(col) = picked_fav {
+                                                        self.hlr_opts.silhouette_fill_color = col;
+                                                        if self.canvas_bg_mode == 0 {
+                                                            self.set_canvas_bg_mode(1);
+                                                        }
+                                                        self.hlr_opts.push_recent_fill_color(col);
+                                                        save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                        self.save_style_to_selected_snapshot();
+                                                    } else if let Some(n) = copied_fav_note {
+                                                        self.status_msg = n;
+                                                        self.status_is_error = false;
+                                                    }
+                                                });
+                                            });
+                                        }
+                                        // Custom Color Presets (one-click save & apply lines + fill + canvas background)
+                                        ui.add_space(7.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(tr(zh, "配色方案", "Color presets")).size(11.5).color(pal.text_primary));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                let save_btn = ui.add(
+                                                    egui::Button::new(
+                                                        RichText::new(tr(zh, "+ 保存当前", "+ Save current"))
+                                                            .size(10.5)
+                                                            .color(pal.text_primary),
+                                                    )
+                                                    .fill(pal.well)
+                                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                                    .rounding(Rounding::same(6.0)),
+                                                );
+                                                if save_btn
+                                                    .on_hover_text(tr(
+                                                        zh,
+                                                        "一键保存当前线条颜色、轮廓填色与画板背景色",
+                                                        "Save current line colors, silhouette fill & canvas background",
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    let next_n = self.hlr_opts.custom_presets.len() + 1;
+                                                    let name = if zh {
+                                                        format!("方案 {}", next_n)
+                                                    } else {
+                                                        format!("Preset {}", next_n)
+                                                    };
+                                                    self.hlr_opts.save_custom_preset(name.clone(), self.canvas_bg_mode);
+                                                    save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                    self.status_msg = if zh {
+                                                        format!("已保存自定义配色：{}", name)
+                                                    } else {
+                                                        format!("Saved custom color preset: {}", name)
+                                                    };
+                                                    self.status_is_error = false;
+                                                }
+                                            });
+                                        });
+                                        if !self.hlr_opts.custom_presets.is_empty() {
+                                            ui.add_space(5.0);
+                                            let presets_snap = self.hlr_opts.custom_presets.clone();
+                                            let mut apply_idx: Option<usize> = None;
+                                            let mut remove_idx: Option<usize> = None;
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                                for (i, pr) in presets_snap.iter().enumerate() {
+                                                    let mut del_clicked = false;
+                                                    let chip_id = ui.id().with(("preset_chip_box", i));
+                                                    let was_hovered = ui.memory(|m| m.data.get_temp::<bool>(chip_id).unwrap_or(false));
+                                                    let chip_resp = egui::Frame::none()
+                                                        .fill(if was_hovered { pal.pill_active } else { pal.well })
+                                                        .stroke(Stroke::new(
+                                                            if was_hovered { 1.3_f32 } else { 1.0_f32 },
+                                                            if was_hovered { ACCENT_AMBER } else { Color32::from_rgba_unmultiplied(120, 128, 145, 70) },
+                                                        ))
+                                                        .rounding(Rounding::same(7.0))
+                                                        .inner_margin(egui::Margin::symmetric(8.0, 4.5))
+                                                        .show(ui, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                                // Larger, high-contrast color preview icons
+                                                                let bg_dot = if pr.bg_mode() != 0 {
+                                                                    Color32::from_rgb(220, 224, 232)
+                                                                } else {
+                                                                    Color32::from_rgb(24, 26, 32)
+                                                                };
+                                                                let sil_dot = Color32::from_rgb(pr.silhouette_color[0], pr.silhouette_color[1], pr.silhouette_color[2]);
+                                                                let (r1, _) = ui.allocate_exact_size(Vec2::new(13.0, 13.0), Sense::hover());
+                                                                ui.painter().rect_filled(r1, Rounding::same(3.5), bg_dot);
+                                                                ui.painter().rect_stroke(r1, Rounding::same(3.5), Stroke::new(1.8_f32, sil_dot));
+                                                                if pr.silhouette_fill_enabled {
+                                                                    let f_dot = Color32::from_rgb(pr.silhouette_fill_color[0], pr.silhouette_fill_color[1], pr.silhouette_fill_color[2]);
+                                                                    let (r2, _) = ui.allocate_exact_size(Vec2::new(13.0, 13.0), Sense::hover());
+                                                                    ui.painter().circle_filled(r2.center(), 6.2, f_dot);
+                                                                    ui.painter().circle_stroke(r2.center(), 6.2, Stroke::new(1.2_f32, sil_dot));
+                                                                }
+                                                                let disp_preset = display_preset_name(&pr.name, zh);
+                                                                ui.label(
+                                                                    RichText::new(disp_preset).size(11.0).strong().color(pal.text_primary),
+                                                                );
+                                                                let del_resp = ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new("×").size(12.0).color(pal.text_muted),
+                                                                    )
+                                                                    .sense(Sense::click()),
+                                                                );
+                                                                if del_resp
+                                                                    .on_hover_text(tr(zh, "删除此方案", "Delete preset"))
+                                                                    .clicked()
+                                                                {
+                                                                    del_clicked = true;
+                                                                    remove_idx = Some(i);
+                                                                }
+                                                            });
+                                                        });
+                                                    // Make the ENTIRE preset box clickable (icons, padding, and text), except the × delete icon
+                                                    let box_resp = ui
+                                                        .interact(chip_resp.response.rect, chip_id, Sense::click())
+                                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                        .on_hover_text(tr(zh, "点击整个卡片一键应用此配色方案", "Click anywhere on card to apply preset"));
+                                                    ui.memory_mut(|m| m.data.insert_temp(chip_id, box_resp.hovered()));
+                                                    if box_resp.clicked() && !del_clicked {
+                                                        apply_idx = Some(i);
+                                                    }
+                                                }
+                                            });
+                                            if let Some(idx) = apply_idx {
+                                                if let Some(new_bg_mode) = self.hlr_opts.apply_custom_preset(idx) {
+                                                    self.set_canvas_bg_mode(new_bg_mode);
+                                                    save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                    self.save_style_to_selected_snapshot();
+                                                    let pname = display_preset_name(&presets_snap[idx].name, zh);
+                                                    self.status_msg = if zh {
+                                                        format!("已一键应用配色方案：{}", pname)
+                                                    } else {
+                                                        format!("Applied color preset: {}", pname)
+                                                    };
+                                                    self.status_is_error = false;
+                                                }
+                                            } else if let Some(idx) = remove_idx {
+                                                if idx < self.hlr_opts.custom_presets.len() {
+                                                    self.hlr_opts.custom_presets.remove(idx);
+                                                    save_style_prefs(&self.hlr_opts.to_style_prefs());
+                                                }
+                                            }
+                                        }
                                     }
                                     hlr_divider(ui);
 
@@ -1919,6 +2519,7 @@ impl PlastiLineApp {
                                         self.last_geom_sig = cur_sig;
                                         self.pending_preview_at = Some(Instant::now() + Duration::from_millis(220));
                                     }
+                                    });
                                 });
                         });
                 },
@@ -1952,8 +2553,8 @@ impl PlastiLineApp {
                 |ui| {
                     egui::Frame::none()
                         .fill(pal.card)
-                        .rounding(Rounding::same(12.0_f32))
-                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .rounding(Rounding::same(14.0_f32))
+                        .stroke(Stroke::NONE)
                         .inner_margin(egui::Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -2140,6 +2741,25 @@ impl eframe::App for PlastiLineApp {
         }
         self.poll_events();
 
+        if let Some((col, due)) = self.pending_recent_fill_color {
+            if Instant::now() >= due {
+                self.pending_recent_fill_color = None;
+                self.hlr_opts.push_recent_fill_color(col);
+                save_style_prefs(&self.hlr_opts.to_style_prefs());
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+        if let Some(due) = self.pending_style_save_at {
+            if Instant::now() >= due {
+                self.pending_style_save_at = None;
+                save_style_prefs(&self.hlr_opts.to_style_prefs());
+                self.save_style_to_selected_snapshot();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+
         // Fire debounced live preview when right-panel geometry options (hidden/hatching/tolerance) changed
         if let Some(due) = self.pending_preview_at {
             if Instant::now() >= due {
@@ -2183,19 +2803,20 @@ impl eframe::App for PlastiLineApp {
         self.draw_titlebar(ctx);
         let pal = self.palette();
 
-        // Leftmost: Resizable Stored Line-Art Gallery (with click-to-sync camera + delete)
+        // Leftmost: Resizable Stored Line-Art Gallery (auto-switches to 2 columns when widened)
         egui::SidePanel::left("gallery_sidebar")
-            .default_width(244.0)
-            .width_range(155.0..=520.0)
+            .default_width(248.0)
+            .width_range(160.0..=580.0)
             .resizable(true)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(pal.app)
                     .inner_margin(egui::Margin {
-                        left: 14.0,
-                        right: 6.0,
-                        top: 14.0,
-                        bottom: 14.0,
+                        left: 12.0,
+                        right: 5.0,
+                        top: 8.0,
+                        bottom: 12.0,
                     }),
             )
             .show(ctx, |ui| {
@@ -2204,17 +2825,18 @@ impl eframe::App for PlastiLineApp {
 
         // Right: Resizable KNURLR-style Controls & Actions
         egui::SidePanel::right("right_controls")
-            .default_width(348.0)
-            .width_range(240.0..=560.0)
+            .default_width(352.0)
+            .width_range(260.0..=560.0)
             .resizable(true)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::none()
                     .fill(pal.app)
                     .inner_margin(egui::Margin {
-                        left: 6.0,
-                        right: 14.0,
-                        top: 14.0,
-                        bottom: 14.0,
+                        left: 5.0,
+                        right: 12.0,
+                        top: 8.0,
+                        bottom: 12.0,
                     }),
             )
             .show(ctx, |ui| {
@@ -2227,10 +2849,10 @@ impl eframe::App for PlastiLineApp {
                 egui::Frame::none()
                     .fill(pal.app)
                     .inner_margin(egui::Margin {
-                        left: 6.0,
-                        right: 6.0,
-                        top: 14.0,
-                        bottom: 14.0,
+                        left: 5.0,
+                        right: 5.0,
+                        top: 8.0,
+                        bottom: 12.0,
                     }),
             )
             .show(ctx, |ui| {
@@ -2360,13 +2982,8 @@ fn hlr_multi_view_row(
 }
 
 fn hlr_divider(ui: &mut egui::Ui) {
-    let dark = ui.visuals().dark_mode;
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
-    ui.painter().line_segment(
-        [Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)],
-        Stroke::new(1.0_f32, if dark { Color32::from_rgb(34, 36, 42) } else { Color32::from_rgb(218, 222, 232) }),
-    );
+    // Borderless modern UI: use clean vertical breathing room instead of hard horizontal divider lines
+    ui.add_space(10.0);
 }
 
 fn hlr_section_header(
@@ -2479,9 +3096,9 @@ fn hlr_drag_box(
     let inner_h = 18.0_f32;
     egui::Frame::none()
         .fill(if dark { BG_WELL } else { Color32::from_rgb(241, 244, 249) })
-        .rounding(Rounding::same(6.0_f32))
-        .stroke(Stroke::new(1.0_f32, if dark { Color32::from_rgb(36, 39, 46) } else { Color32::from_rgb(206, 212, 224) }))
-        .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+        .rounding(Rounding::same(7.0_f32))
+        .stroke(Stroke::new(1.0_f32, if dark { Color32::from_rgb(44, 48, 58) } else { Color32::from_rgb(206, 212, 224) }))
+        .inner_margin(egui::Margin::symmetric(6.0, 4.0))
         .show(ui, |ui| {
             ui.set_min_size(Vec2::new(inner_w, inner_h));
             ui.set_max_size(Vec2::new(inner_w, inner_h));
@@ -2489,6 +3106,11 @@ fn hlr_drag_box(
                 Vec2::new(inner_w, inner_h),
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
                 |ui| {
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                    ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
                     ui.add(
                         egui::DragValue::new(val)
                             .range(range)
@@ -2883,28 +3505,47 @@ fn paint_line_layers(
     weight_scale: f32,
     hlr_opts: Option<&HiddenLineOptions>,
 ) {
-    let mapped = map_to_canvas(layers, rect.width() as f64, rect.height() as f64, 8.0);
+    let is_thumb = weight_scale < 0.85;
+    let map_margin = if is_thumb { 1.5 } else { 8.0 };
+    let mapped = map_to_canvas(layers, rect.width() as f64, rect.height() as f64, map_margin);
     let ox = rect.left();
     let oy = rect.top();
 
     let use_colors = hlr_opts.map(|o| o.use_colors).unwrap_or(true);
-    let (col_sil, col_sharp, col_smooth, col_hidden) = if light_bg {
+    let (sil_rgb, vis_rgb, sm_rgb) = if light_bg {
         (
-            Color32::from_rgb(9, 9, 11),
-            Color32::from_rgb(24, 24, 27),
-            Color32::from_rgb(24, 24, 27),
-            Color32::from_rgb(145, 152, 166),
+            hlr_opts.map(|o| o.silhouette_color).unwrap_or(vis.silhouette_color),
+            hlr_opts.map(|o| o.visible_color).unwrap_or(vis.visible_color),
+            hlr_opts.map(|o| o.smooth_color).unwrap_or(vis.smooth_color),
         )
     } else {
         (
-            Color32::from_rgb(245, 247, 252),
-            Color32::from_rgb(212, 218, 228),
-            Color32::from_rgb(212, 218, 228),
-            Color32::from_rgb(138, 144, 158),
+            hlr_opts.map(|o| o.dark_silhouette_color).unwrap_or([245, 247, 252]),
+            hlr_opts.map(|o| o.dark_visible_color).unwrap_or([212, 218, 228]),
+            hlr_opts.map(|o| o.dark_smooth_color).unwrap_or([212, 218, 228]),
         )
     };
+    let (col_sil, col_sharp, col_smooth, col_hidden) = (
+        Color32::from_rgb(sil_rgb[0], sil_rgb[1], sil_rgb[2]),
+        Color32::from_rgb(vis_rgb[0], vis_rgb[1], vis_rgb[2]),
+        Color32::from_rgb(sm_rgb[0], sm_rgb[1], sm_rgb[2]),
+        if light_bg {
+            Color32::from_rgb(115, 122, 136)
+        } else {
+            Color32::from_rgb(138, 144, 158)
+        },
+    );
 
-    let (w_sil, w_sharp, w_smooth, w_hidden, dash_len, dash_gap) = if let Some(o) = hlr_opts {
+    let (w_sil, w_sharp, w_smooth, w_hidden, dash_len, dash_gap) = if is_thumb {
+        (
+            0.95_f32,
+            0.42_f32,
+            0.42_f32,
+            0.32_f32,
+            3.5_f32,
+            3.0_f32,
+        )
+    } else if let Some(o) = hlr_opts {
         let w_inner = (o.visible_stroke * 2.4).clamp(0.4, 12.0);
         (
             (o.silhouette_stroke * 3.2).clamp(0.4, 14.0),
@@ -2935,8 +3576,23 @@ fn paint_line_layers(
         fallback
     };
 
-    // Bottom-to-top draw order matching Affinity: 01_Silhouette at bottom, then 04, 03, 02 on top
+    // Bottom-to-top draw order matching Affinity: 01_Silhouette fill + stroke at bottom, then 04, 03, 02 on top
     if vis.silhouette {
+        let sil_fill = vis.silhouette_fill.or_else(|| {
+            hlr_opts.and_then(|o| {
+                if o.silhouette_fill_enabled {
+                    Some(o.silhouette_fill_color)
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some([fr, fg, fb]) = sil_fill {
+            let fill_col = Color32::from_rgb(fr, fg, fb);
+            for pl in &mapped.silhouette {
+                draw_filled_polygon_concave(painter, pl, ox, oy, fill_col);
+            }
+        }
         let stroke = Stroke::new(w_sil, col_sil);
         for pl in &mapped.silhouette {
             draw_solid_polyline(painter, pl, ox, oy, stroke);
@@ -2959,6 +3615,156 @@ fn paint_line_layers(
             let stroke = Stroke::new(w_sharp, pick_col(&mapped.sharp_colors, idx, col_sharp));
             draw_solid_polyline(painter, pl, ox, oy, stroke);
         }
+    }
+}
+
+fn draw_filled_polygon_concave(
+    painter: &egui::Painter,
+    pl: &[[f64; 2]],
+    ox: f32,
+    oy: f32,
+    fill: Color32,
+) {
+    if pl.len() < 4 {
+        return;
+    }
+    let first = pl[0];
+    let last = *pl.last().unwrap();
+    if (first[0] - last[0]).hypot(first[1] - last[1]) > 2.0 {
+        return;
+    }
+    // Deduplicate consecutive near-identical vertices so ear-clipping stays fast and stable
+    let mut ring: Vec<[f64; 2]> = Vec::with_capacity(pl.len());
+    for &p in &pl[..pl.len() - 1] {
+        if let Some(&prev) = ring.last() {
+            if (p[0] - prev[0]).hypot(p[1] - prev[1]) < 0.35 {
+                continue;
+            }
+        }
+        ring.push(p);
+    }
+    while ring.len() >= 3 {
+        let a = ring[0];
+        let b = *ring.last().unwrap();
+        if (a[0] - b[0]).hypot(a[1] - b[1]) < 0.35 {
+            ring.pop();
+        } else {
+            break;
+        }
+    }
+    if ring.len() < 3 {
+        return;
+    }
+    // Ensure counter-clockwise orientation in Y-down screen space (signed area > 0)
+    let mut area2 = 0.0_f64;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    if area2.abs() < 1e-6 {
+        return;
+    }
+    if area2 < 0.0 {
+        ring.reverse();
+    }
+
+    let cross2 = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> f64 {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let pt_in_tri = |p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]| -> bool {
+        let c1 = cross2(a, b, p);
+        let c2 = cross2(b, c, p);
+        let c3 = cross2(c, a, p);
+        c1 >= -1e-9 && c2 >= -1e-9 && c3 >= -1e-9
+    };
+
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(ring.len());
+    for &p in &ring {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(ox + p[0] as f32, oy + p[1] as f32),
+            uv: egui::epaint::WHITE_UV,
+            color: fill,
+        });
+    }
+
+    let mut idx: Vec<usize> = (0..ring.len()).collect();
+    let mut guard = 0usize;
+    let max_iters = ring.len().saturating_mul(3).max(16);
+    while idx.len() > 3 && guard < max_iters {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let i_prev = idx[(i + m - 1) % m];
+            let i_curr = idx[i];
+            let i_next = idx[(i + 1) % m];
+            let a = ring[i_prev];
+            let b = ring[i_curr];
+            let c = ring[i_next];
+            if cross2(a, b, c) <= 1e-9 {
+                continue;
+            }
+            let min_x = a[0].min(b[0]).min(c[0]);
+            let max_x = a[0].max(b[0]).max(c[0]);
+            let min_y = a[1].min(b[1]).min(c[1]);
+            let max_y = a[1].max(b[1]).max(c[1]);
+            let mut any_inside = false;
+            for &other in &idx {
+                if other == i_prev || other == i_curr || other == i_next {
+                    continue;
+                }
+                let p = ring[other];
+                if p[0] < min_x || p[0] > max_x || p[1] < min_y || p[1] > max_y {
+                    continue;
+                }
+                if pt_in_tri(p, a, b, c) {
+                    any_inside = true;
+                    break;
+                }
+            }
+            if !any_inside {
+                mesh.indices.push(i_prev as u32);
+                mesh.indices.push(i_curr as u32);
+                mesh.indices.push(i_next as u32);
+                idx.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            // Degenerate/collinear vertex fallback: drop the flattest vertex to continue cleanly
+            let mut best_i = 0usize;
+            let mut best_abs = f64::INFINITY;
+            for i in 0..m {
+                let a = ring[idx[(i + m - 1) % m]];
+                let b = ring[idx[i]];
+                let c = ring[idx[(i + 1) % m]];
+                let cr = cross2(a, b, c).abs();
+                if cr < best_abs {
+                    best_abs = cr;
+                    best_i = i;
+                }
+            }
+            let i_prev = idx[(best_i + m - 1) % m];
+            let i_curr = idx[best_i];
+            let i_next = idx[(best_i + 1) % m];
+            if cross2(ring[i_prev], ring[i_curr], ring[i_next]) > 0.0 {
+                mesh.indices.push(i_prev as u32);
+                mesh.indices.push(i_curr as u32);
+                mesh.indices.push(i_next as u32);
+            }
+            idx.remove(best_i);
+        }
+    }
+    if idx.len() == 3 {
+        mesh.indices.push(idx[0] as u32);
+        mesh.indices.push(idx[1] as u32);
+        mesh.indices.push(idx[2] as u32);
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -3029,6 +3835,322 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn display_preset_name(name: &str, zh: bool) -> String {
+    if !zh {
+        if let Some(rest) = name.strip_prefix("方案 ") {
+            return format!("Preset {}", rest);
+        }
+        if let Some(rest) = name.strip_prefix("方案") {
+            return format!("Preset {}", rest.trim());
+        }
+    } else if let Some(rest) = name.strip_prefix("Preset ") {
+        return format!("方案 {}", rest);
+    }
+    name.to_string()
+}
+
+fn format_hex_rgb(c: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
+fn parse_hex_color_flexible(raw: &str) -> Option<[u8; 3]> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|ch: char| ch == '"' || ch == '\'' || ch == ';' || ch == ',');
+    let h = cleaned.strip_prefix('#').unwrap_or(cleaned).trim();
+    if h.len() == 3 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        let b = h.as_bytes();
+        let d = |ch: u8| -> Option<u8> {
+            let v = u8::from_str_radix(std::str::from_utf8(&[ch]).ok()?, 16).ok()?;
+            Some(v * 17)
+        };
+        return Some([d(b[0])?, d(b[1])?, d(b[2])?]);
+    }
+    if (h.len() == 6 || h.len() == 8) && h.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+        return Some([r, g, b]);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn get_clipboard_text_win32() -> Option<String> {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hWndNewOwner: *mut c_void) -> i32;
+        fn GetClipboardData(uFormat: u32) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hMem: *mut c_void) -> i32;
+    }
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let result = if !h.is_null() {
+            let ptr = GlobalLock(h) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 4096 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let s = String::from_utf16_lossy(slice);
+                GlobalUnlock(h);
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn get_clipboard_text_win32() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn set_clipboard_text_win32(text: &str) -> bool {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hWndNewOwner: *mut c_void) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
+        fn GlobalLock(hMem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hMem: *mut c_void) -> i32;
+        fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
+    }
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+        if !ok {
+            GlobalFree(hmem);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+fn set_clipboard_text_win32(_text: &str) -> bool {
+    false
+}
+
+/// Detect Ctrl+C (copy HEX) / Ctrl+V (paste HEX) while the mouse hovers over any color swatch.
+fn check_hover_copy_paste(ui: &egui::Ui, hovered: bool, current_rgb: [u8; 3]) -> (Option<String>, Option<[u8; 3]>) {
+    if !hovered || ui.ctx().wants_keyboard_input() {
+        return (None, None);
+    }
+    let mut do_copy = false;
+    let mut pasted_text: Option<String> = None;
+    let mut ctrl_v_pressed = false;
+    ui.input(|i| {
+        for ev in &i.events {
+            match ev {
+                egui::Event::Copy => do_copy = true,
+                egui::Event::Paste(txt) => pasted_text = Some(txt.clone()),
+                _ => {}
+            }
+        }
+        if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::C) {
+            do_copy = true;
+        }
+        if (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::V) {
+            ctrl_v_pressed = true;
+        }
+    });
+    let copied = if do_copy {
+        let hex = format_hex_rgb(current_rgb);
+        set_clipboard_text_win32(&hex);
+        ui.ctx().copy_text(hex.clone());
+        Some(hex)
+    } else {
+        None
+    };
+    let pasted = if let Some(txt) = pasted_text {
+        parse_hex_color_flexible(&txt)
+    } else if ctrl_v_pressed {
+        get_clipboard_text_win32().and_then(|t| parse_hex_color_flexible(&t))
+    } else {
+        None
+    };
+    (copied, pasted)
+}
+
+/// Compact inline HEX input box (#RRGGBB) synced with an RGB color array.
+fn inline_hex_input(ui: &mut egui::Ui, id_salt: &str, col: &mut [u8; 3]) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let synced_hex = format_hex_rgb(*col);
+    let mut buf = ui.data_mut(|d| {
+        d.get_temp::<(String, [u8; 3])>(id)
+            .map(|(s, last)| if last == *col { s } else { synced_hex.clone() })
+            .unwrap_or_else(|| synced_hex.clone())
+    });
+    let resp = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .desired_width(64.0)
+            .font(egui::FontId::monospace(10.5))
+            .hint_text("#RRGGBB"),
+    );
+    let mut changed = false;
+    if resp.changed() {
+        if let Some(rgb) = parse_hex_color_flexible(&buf) {
+            if rgb != *col {
+                *col = rgb;
+                changed = true;
+            }
+        }
+    }
+    if resp.lost_focus() {
+        if let Some(rgb) = parse_hex_color_flexible(&buf) {
+            if rgb != *col {
+                *col = rgb;
+                changed = true;
+            }
+            buf = format_hex_rgb(*col);
+        } else {
+            buf = format_hex_rgb(*col);
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (buf, *col)));
+    changed
+}
+
+/// Custom color swatch with:
+/// 1) Hover Ctrl+C to copy #RRGGBB and Ctrl+V to paste HEX from clipboard;
+/// 2) Click popup with full color wheel + HEX input + Copy/Paste buttons.
+fn color_swatch_with_hex_popup(
+    ui: &mut egui::Ui,
+    id_salt: String,
+    col: &mut [u8; 3],
+    size: Vec2,
+    zh: bool,
+) -> (bool, Option<String>) {
+    let popup_id = ui.make_persistent_id(&id_salt);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(4.5), Color32::from_rgb(col[0], col[1], col[2]));
+    let border = if resp.hovered() || ui.memory(|m| m.is_popup_open(popup_id)) {
+        Stroke::new(1.8_f32, ACCENT_AMBER)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(150, 158, 175, 140))
+    };
+    p.rect_stroke(rect, Rounding::same(4.5), border);
+
+    let tip = if zh {
+        format!("{} · 点击选色/输 HEX · 悬停 Ctrl+C 复制 / Ctrl+V 粘贴", format_hex_rgb(*col))
+    } else {
+        format!("{} · Click for picker/HEX · Hover Ctrl+C copy / Ctrl+V paste", format_hex_rgb(*col))
+    };
+    let resp = resp.on_hover_text(tip);
+
+    let mut changed = false;
+    let mut notice: Option<String> = None;
+
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+
+    let (copied, pasted) = check_hover_copy_paste(ui, resp.hovered(), *col);
+    if let Some(hx) = copied {
+        notice = Some(if zh { format!("已复制颜色 {}", hx) } else { format!("Copied {}", hx) });
+    }
+    if let Some(rgb) = pasted {
+        if rgb != *col {
+            *col = rgb;
+            changed = true;
+        }
+        notice = Some(if zh {
+            format!("已粘贴颜色 {}", format_hex_rgb(rgb))
+        } else {
+            format!("Pasted {}", format_hex_rgb(rgb))
+        });
+    }
+
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(220.0);
+            let mut c32 = Color32::from_rgb(col[0], col[1], col[2]);
+            if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque) {
+                let next = [c32.r(), c32.g(), c32.b()];
+                if next != *col {
+                    *col = next;
+                    changed = true;
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("HEX").size(10.5).strong());
+                if inline_hex_input(ui, &format!("{}_popup_hex", id_salt), col) {
+                    changed = true;
+                }
+                if ui.small_button(tr(zh, "复制", "Copy")).clicked() {
+                    let hx = format_hex_rgb(*col);
+                    set_clipboard_text_win32(&hx);
+                    ui.ctx().copy_text(hx.clone());
+                    notice = Some(if zh { format!("已复制颜色 {}", hx) } else { format!("Copied {}", hx) });
+                }
+                if ui.small_button(tr(zh, "粘贴", "Paste")).clicked() {
+                    if let Some(rgb) = get_clipboard_text_win32().and_then(|t| parse_hex_color_flexible(&t)) {
+                        *col = rgb;
+                        changed = true;
+                        notice = Some(if zh {
+                            format!("已粘贴颜色 {}", format_hex_rgb(rgb))
+                        } else {
+                            format!("Pasted {}", format_hex_rgb(rgb))
+                        });
+                    }
+                }
+            });
+        },
+    );
+
+    (changed, notice)
+}
+
 fn apply_ui_theme(ctx: &egui::Context, light: bool) {
     let pal = if light { UiPalette::light() } else { UiPalette::dark() };
     let mut visuals = if light {
@@ -3044,6 +4166,16 @@ fn apply_ui_theme(ctx: &egui::Context, light: bool) {
     visuals.widgets.active.bg_fill = pal.pill_active;
     visuals.selection.bg_fill = ACCENT_AMBER;
     ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        // Slim non-overlapping scrollbar so it NEVER covers right-edge switches or color swatches
+        let mut sc = egui::style::ScrollStyle::solid();
+        sc.bar_width = 5.0;
+        sc.bar_inner_margin = 6.0;
+        sc.bar_outer_margin = 2.0;
+        sc.handle_min_length = 28.0;
+        sc.foreground_color = false;
+        style.spacing.scroll = sc;
+    });
 }
 
 fn load_app_icon() -> Option<egui::IconData> {
