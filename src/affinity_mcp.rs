@@ -243,7 +243,7 @@ impl AffinityClient {
             json!({
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": { "name": "PlastiLine", "version": "2.0.1" }
+                "clientInfo": { "name": "PlastiLine", "version": "2.0.2" }
             }),
         )?;
         if let Some(url) = self.post_url.lock().unwrap().clone() {

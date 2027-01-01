@@ -3166,6 +3166,40 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn test_live_isolate_mode_detection() {
+        let mut p = crate::plasticity_mcp::PlasticityClient::new();
+        let (cam, _, _, _, has_sel, vp_vis) = p.status_frame_info_full().expect("status failed");
+        println!("STATUS: has_sel={} vp_vis={} proj={}", has_sel, vp_vis, cam.projection);
+        // Force has_sel=false to test Isolate Mode detection directly even if a body is currently selected
+        let t0 = std::time::Instant::now();
+        let iso = p.detect_isolated_body_ids(&cam, false, vp_vis);
+        let ms = t0.elapsed().as_millis();
+        println!("DETECT_ISOLATED ({} ms): {:?}", ms, iso);
+
+        let mut opts = HiddenLineOptions::default();
+        opts.hidden_enabled = false;
+        let t1 = std::time::Instant::now();
+        let snap = p.capture_native_hidden_lines(&opts, 1).expect("capture failed");
+        let ms1 = t1.elapsed().as_millis();
+        println!(
+            "CAPTURE ({} ms): mode={} bodies={} sil={} sharp={} smooth={}",
+            ms1,
+            snap.selection_mode,
+            snap.body_count,
+            snap.layers.silhouette.len(),
+            snap.layers.sharp.len(),
+            snap.layers.smooth.len()
+        );
+        if let Ok(out_dir) = std::env::var("PLASTILINE_TEST_OUT") {
+            let dir = PathBuf::from(out_dir);
+            let _ = fs::create_dir_all(&dir);
+            let svg = build_svg(&snap, &LayerVisibility::default(), 1.0, 1920.0, 1080.0, false);
+            fs::write(dir.join("live_isolated.svg"), &svg).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn test_live_color_and_affinity_order() {
         let mut p = crate::plasticity_mcp::PlasticityClient::new();
         let mut opts = HiddenLineOptions::default();

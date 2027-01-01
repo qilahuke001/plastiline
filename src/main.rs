@@ -109,6 +109,10 @@ enum WorkerEvent {
         plasticity_ok: bool,
         affinity_ok: bool,
     },
+    StatusNotice {
+        zh: String,
+        en: String,
+    },
     Captured(Result<LineArtSnapshot, String>),
     LivePreviewReady(Result<LineArtSnapshot, String>),
     CameraSynced(Result<String, String>),
@@ -183,6 +187,25 @@ impl PlastiLineApp {
         thread::spawn(move || {
             let mut plasticity = PlasticityClient::new();
             let mut affinity = AffinityClient::new();
+            let wait_tx = evt_tx.clone();
+            let wait_ctx = ctx_clone.clone();
+            plasticity.set_wait_notifier(move |payload: &str| {
+                let (cmd, rem) = payload.split_once('|').unwrap_or((payload, "10"));
+                let cn_label = match cmd {
+                    "move-item" | "move" => "移动",
+                    "rotate-item" | "rotate" => "旋转",
+                    "scale-item" | "scale" => "缩放",
+                    "fillet" | "fillet-shell" => "倒圆角",
+                    "extrude" => "拉伸",
+                    "boolean" => "布尔运算",
+                    _ => "编辑操作",
+                };
+                let _ = wait_tx.send(WorkerEvent::StatusNotice {
+                    zh: format!("Plasticity 正在执行{}（{}），请按回车/右键确认或 Esc 取消（自动等待 {}s）...", cn_label, cmd, rem),
+                    en: format!("Plasticity is busy ({}); confirm or press Esc — auto-waiting {}s...", cmd, rem),
+                });
+                wait_ctx.request_repaint();
+            });
 
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
@@ -381,13 +404,21 @@ impl PlastiLineApp {
                     self.plasticity_connected = plasticity_ok;
                     self.affinity_connected = affinity_ok;
                 }
+                WorkerEvent::StatusNotice { zh, en } => {
+                    self.status_msg = if self.is_zh { zh } else { en };
+                    self.status_is_error = false;
+                }
                 WorkerEvent::Captured(res) => {
                     self.busy = false;
                     match res {
                         Ok(snap) => {
                             let disp_name = display_snap_name(&snap.name, self.is_zh);
                             let msg = if self.is_zh {
-                                let scope = if snap.selection_mode == "selected" { "仅选中" } else { "全部可见" };
+                                let scope = match snap.selection_mode.as_str() {
+                                    "selected" => "仅选中",
+                                    "isolated" => "仅独显",
+                                    _ => "全部可见",
+                                };
                                 format!(
                                     "已生成 {}（{} {} 个物体 · {} 条路径，已绑定当前3D相机）",
                                     disp_name, scope, snap.body_count, snap.layers.total_polylines()

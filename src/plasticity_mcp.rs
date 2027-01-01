@@ -223,6 +223,7 @@ pub struct PlasticityClient {
     agent: ureq::Agent,
     session_id: Option<String>,
     req_id: AtomicU64,
+    wait_notifier: Option<Box<dyn Fn(&str) + Send>>,
 }
 
 const NAMED_VIEWS: &[(&str, &str, [f64; 3], [f64; 3])] = &[
@@ -295,7 +296,15 @@ impl PlasticityClient {
             agent,
             session_id: None,
             req_id: AtomicU64::new(1),
+            wait_notifier: None,
         }
+    }
+
+    pub fn set_wait_notifier<F>(&mut self, f: F)
+    where
+        F: Fn(&str) + Send + 'static,
+    {
+        self.wait_notifier = Some(Box::new(f));
     }
 
     fn next_id(&self) -> u64 {
@@ -373,7 +382,7 @@ impl PlasticityClient {
             json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "PlastiLine", "version": "2.0.1" }
+                "clientInfo": { "name": "PlastiLine", "version": "2.0.2" }
             }),
         )?;
         // Send initialized notification (best-effort)
@@ -441,6 +450,13 @@ impl PlasticityClient {
     }
 
     pub fn status_frame_info(&mut self) -> Result<(CameraState, f64, Option<String>, Option<String>), String> {
+        let (cam, aspect, fp, ac, _, _) = self.status_frame_info_full()?;
+        Ok((cam, aspect, fp, ac))
+    }
+
+    pub fn status_frame_info_full(
+        &mut self,
+    ) -> Result<(CameraState, f64, Option<String>, Option<String>, bool, bool), String> {
         let st = self.call_tool("status", json!({}))?;
         let frame = st
             .get("frame")
@@ -481,12 +497,634 @@ impl PlasticityClient {
             .get("activeCommand")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
-        Ok((camera, aspect, file_path, active_command))
+        let viewport_visible = st
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .map_or(true, |s| s == "visible");
+        let sel_count = st
+            .get("selection")
+            .and_then(|s| s.as_object())
+            .map(|obj| {
+                ["solids", "sheets", "groups", "faces", "edges", "vertices"]
+                    .iter()
+                    .map(|k| obj.get(*k).and_then(|v| v.as_u64()).unwrap_or(0))
+                    .sum::<u64>()
+            })
+            .unwrap_or(0);
+        Ok((camera, aspect, file_path, active_command, sel_count > 0, viewport_visible))
+    }
+
+    /// Detect Plasticity Isolate Mode (`.`) when selection is empty:
+    /// Plasticity 27.1's `scene.isHidden` / `scene.isVisible` do not reflect Isolate Mode,
+    /// whereas `screenshot` renders ONLY the currently isolated bodies on a transparent canvas.
+    /// Returns `Some(isolated_body_ids)` only when Isolate Mode is empirically detected;
+    /// returns `None` in Normal Mode (zero false positives) or when selection is non-empty.
+    pub fn detect_isolated_body_ids(
+        &mut self,
+        live_cam: &CameraState,
+        has_selection: bool,
+        viewport_visible: bool,
+    ) -> Option<Vec<i64>> {
+        if has_selection || !viewport_visible || live_cam.projection != "orthographic" {
+            return None;
+        }
+        let cam_h = live_cam.height;
+        if !cam_h.is_finite() || cam_h <= 1e-6 {
+            return None;
+        }
+
+        // 1. Grab read-only live viewport screenshot (reflects Isolate Mode exactly)
+        let (_, images) = self.call_tool_with_images("screenshot", json!({})).ok()?;
+        let live_b64 = images.first()?;
+        let (lw, lh, live_rgba) = decode_png_rgba_b64(live_b64)?;
+        if lw < 16 || lh < 16 {
+            return None;
+        }
+
+        // Build half-res alpha masks (dil1 ~2px & dil2 ~4px)
+        let gw = (lw + 1) / 2;
+        let gh = (lh + 1) / 2;
+        let mut alpha_half = vec![0u8; gw * gh];
+        let mut painted_px = 0usize;
+        for y in 0..lh {
+            let row = y * lw * 4;
+            let hy = y / 2;
+            let hrow = hy * gw;
+            for x in 0..lw {
+                if live_rgba[row + x * 4 + 3] > 10 {
+                    painted_px += 1;
+                    alpha_half[hrow + (x / 2)] = 1;
+                }
+            }
+        }
+        if painted_px < 16 {
+            return None;
+        }
+
+        let dilate_half = |src: &[u8], rad: isize| -> Vec<u8> {
+            let mut dst = vec![0u8; gw * gh];
+            for y in 0..gh {
+                let row = y * gw;
+                for x in 0..gw {
+                    if src[row + x] == 0 {
+                        continue;
+                    }
+                    let y0 = (y as isize - rad).max(0) as usize;
+                    let y1 = (y as isize + rad).min(gh as isize - 1) as usize;
+                    let x0 = (x as isize - rad).max(0) as usize;
+                    let x1 = (x as isize + rad).min(gw as isize - 1) as usize;
+                    for yy in y0..=y1 {
+                        let drow = yy * gw;
+                        for xx in x0..=x1 {
+                            dst[drow + xx] = 1;
+                        }
+                    }
+                }
+            }
+            dst
+        };
+
+        let mask_dil1 = dilate_half(&alpha_half, 1);
+        let mask_dil2 = dilate_half(&alpha_half, 2);
+
+        let pack_bits_b64 = |mask: &[u8]| -> String {
+            let mut packed = vec![0u8; (mask.len() + 7) / 8];
+            for (i, &v) in mask.iter().enumerate() {
+                if v != 0 {
+                    packed[i >> 3] |= 1u8 << (i & 7);
+                }
+            }
+            encode_b64_bytes(&packed)
+        };
+        let dil1_b64 = pack_bits_b64(&mask_dil1);
+        let dil2_b64 = pack_bits_b64(&mask_dil2);
+
+        // 2. Stage 1 inside Plasticity JS: project ALL mesh vertices of ALL non-hidden bodies onto half-res masks
+        let stage1_cfg = json!({
+            "lw": lw,
+            "lh": lh,
+            "gw": gw,
+            "gh": gh,
+            "dir": live_cam.direction,
+            "up": live_cam.up,
+            "tgt": live_cam.target,
+            "camH": cam_h,
+            "dil1B64": dil1_b64,
+            "dil2B64": dil2_b64
+        });
+        let stage1_code = format!(
+            r#"const CFG = {stage1_cfg};
+function isEffectivelyHidden(ref) {{
+  let cur = ref;
+  while (cur !== undefined && cur !== null) {{
+    if (scene.isHidden(cur)) return true;
+    if (typeof scene.isVisible === "function" && !scene.isVisible(cur)) return true;
+    cur = scene.parent(cur);
+  }}
+  return false;
+}}
+const ids = [...scene.solids, ...scene.sheets].filter(id => !isEffectivelyHidden(id));
+if (ids.length <= 1) return {{ total: ids.length, rejected: 0, survivors: ids }};
+function b64ToBytes(b64) {{
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const lut = new Int16Array(128).fill(-1);
+  for (let i = 0; i < chars.length; i++) lut[chars.charCodeAt(i)] = i;
+  const out = new Uint8Array(Math.floor(b64.length * 3 / 4));
+  let o = 0, buf = 0, bits = 0;
+  for (let i = 0; i < b64.length; i++) {{
+    const c = b64.charCodeAt(i);
+    if (c === 61) break;
+    const v = c < 128 ? lut[c] : -1;
+    if (v < 0) continue;
+    buf = (buf << 6) | v; bits += 6;
+    if (bits >= 8) {{ bits -= 8; out[o++] = (buf >> bits) & 255; }}
+  }}
+  return out;
+}}
+const m1 = b64ToBytes(CFG.dil1B64);
+const m2 = b64ToBytes(CFG.dil2B64);
+const gw = CFG.gw, gh = CFG.gh, lw = CFG.lw, lh = CFG.lh;
+const hasBit = (m, hx, hy) => {{
+  if (hx < 0 || hx >= gw || hy < 0 || hy >= gh) return false;
+  const idx = hy * gw + hx;
+  return ((m[idx >> 3] >> (idx & 7)) & 1) !== 0;
+}};
+const norm3 = (v) => {{ const l = Math.hypot(v[0],v[1],v[2])||1; return [v[0]/l,v[1]/l,v[2]/l]; }};
+const cross3 = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const z = norm3(CFG.dir);
+let x = cross3(CFG.up, z);
+if (Math.hypot(x[0],x[1],x[2]) < 1e-6) x = cross3([0,1,0], z);
+x = norm3(x);
+const y = cross3(z, x);
+const tx = CFG.tgt[0], ty = CFG.tgt[1], tz = CFG.tgt[2];
+const scaleY = lh / CFG.camH;
+const ff = render.facetFaces(ids, {{ curveChordTolerance: 0.025 }});
+const pos = ff.faces && ff.faces.positions ? ff.faces.positions : [];
+const posOff = ff.faces && ff.faces.positionOffsets ? ff.faces.positionOffsets : [];
+let rejected = 0;
+const survivors = [];
+for (let b = 0; b < ids.length; b++) {{
+  const s = posOff[b] || 0;
+  const e = (b + 1 < posOff.length) ? posOff[b + 1] : pos.length;
+  const nV = Math.floor((e - s) / 3);
+  if (nV === 0) continue;
+  const step = nV > 1200 ? Math.floor(nV / 1200) : 1;
+  let inFrustum = 0, out2 = 0, out1 = 0;
+  for (let i = 0; i < nV; i += step) {{
+    const o = s + i * 3;
+    const dx = pos[o] - tx, dy = pos[o+1] - ty, dz = pos[o+2] - tz;
+    const cx = dx*x[0] + dy*x[1] + dz*x[2];
+    const cy = dx*y[0] + dy*y[1] + dz*y[2];
+    const sx = lw * 0.5 + cx * scaleY;
+    const sy = lh * 0.5 - cy * scaleY;
+    if (sx >= 6 && sx < lw - 6 && sy >= 6 && sy < lh - 6) {{
+      inFrustum++;
+      const hx = Math.floor(sx * 0.5), hy = Math.floor(sy * 0.5);
+      if (!hasBit(m2, hx, hy)) out2++;
+      if (!hasBit(m1, hx, hy)) out1++;
+    }}
+  }}
+  if (inFrustum === 0) continue;
+  if (inFrustum >= 3 && out2 * 100 >= inFrustum * 15) {{
+    rejected++;
+  }} else if (out2 === 0 && out1 * 100 <= inFrustum * 8) {{
+    survivors.push(ids[b]);
+  }} else if (out2 > 0) {{
+    rejected++;
+  }}
+}}
+return {{ total: ids.length, rejected, survivors }};"#
+        );
+
+        let st1_reply = self
+            .call_tool(
+                "execute",
+                json!({
+                    "code": stage1_code,
+                    "preview": true,
+                    "description": "Detect Plasticity Isolate Mode via viewport alpha projection"
+                }),
+            )
+            .ok()?;
+        let st1 = st1_reply.get("value")?;
+        let rejected = st1.get("rejected").and_then(|v| v.as_u64()).unwrap_or(0);
+        if rejected == 0 {
+            return None;
+        }
+        let survivors: Vec<i64> = st1
+            .get("survivors")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default();
+        if survivors.is_empty() {
+            return None;
+        }
+        if survivors.len() == 1 {
+            return Some(survivors);
+        }
+
+        // 3. Stage 2: verify each survivor against full-res `screenshot` alpha (1px),
+        // tight 1px CAD edges (3 samples/edge), and exact pixel-aligned `capture` luma diff!
+        let cap_h = (lh.min(640) as usize).max(256);
+        let cap_w = (((cap_h as f64) * (lw as f64) / (lh as f64)).round() as usize).max(256);
+        let stage2_cfg = json!({
+            "survivors": survivors,
+            "lw": lw,
+            "lh": lh,
+            "capW": cap_w,
+            "capH": cap_h,
+            "dir": live_cam.direction,
+            "up": live_cam.up,
+            "tgt": live_cam.target,
+            "camH": cam_h
+        });
+        let stage2_code = format!(
+            r#"const CFG = {stage2_cfg};
+const norm3 = (v) => {{ const l = Math.hypot(v[0],v[1],v[2])||1; return [v[0]/l,v[1]/l,v[2]/l]; }};
+const cross3 = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+const z = norm3(CFG.dir);
+let x = cross3(CFG.up, z);
+if (Math.hypot(x[0],x[1],x[2]) < 1e-6) x = cross3([0,1,0], z);
+x = norm3(x);
+const y = cross3(z, x);
+const dist = Math.max(CFG.camH * 4.0, 20.0);
+const tgt = CFG.tgt;
+const eye = [tgt[0]+z[0]*dist, tgt[1]+z[1]*dist, tgt[2]+z[2]*dist];
+const viewMat = new Float64Array([x[0],x[1],x[2],0, y[0],y[1],y[2],0, z[0],z[1],z[2],0, eye[0],eye[1],eye[2],1]);
+const S = CFG.camH * 0.5;
+const projMat = new Float64Array([1/S,0,0,0, 0,1/S,0,0, 0,0,-2/(dist*4-0.001),0, 0,0,-(dist*4+0.001)/(dist*4-0.001),1]);
+const I = new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+const hlr = render.hiddenLines(CFG.survivors, {{
+  camera: {{ projection: projMat, view: viewMat, viewport: I }},
+  includeEdges: true,
+  includeSilhouette: true,
+  includeSmooth: false,
+  includeInvisible: false,
+  curveChordTolerance: 0.002,
+  curveChordAngle: 12 * Math.PI / 180
+}});
+const geo = hlr.geo, meta = hlr.meta;
+const nRows = Math.floor(meta.length / 13);
+const perBody = new Map();
+for (const id of CFG.survivors) perBody.set(id, {{ pts: [], vpts: [], minX: 1e9, maxX: -1e9, minY: 1e9, maxY: -1e9 }});
+const lw = CFG.lw, lh = CFG.lh;
+const addPt = (st, nx, ny) => {{
+  const sx = lw * 0.5 + nx * (lh * 0.5);
+  const sy = lh * 0.5 - ny * (lh * 0.5);
+  if (sx < 2 || sx >= lw - 2 || sy < 2 || sy >= lh - 2) return;
+  if (sx < st.minX) st.minX = sx; if (sx > st.maxX) st.maxX = sx;
+  if (sy < st.minY) st.minY = sy; if (sy > st.maxY) st.maxY = sy;
+  if (st.pts.length < 72) st.pts.push([Math.round(sx * 10) / 10, Math.round(sy * 10) / 10]);
+}};
+for (let i = 0; i < nRows; i++) {{
+  const o = i * 13;
+  if (meta[o + 8] === 1007) continue;
+  const bid = meta[o + 1];
+  const st = perBody.get(bid);
+  if (!st) continue;
+  const c7 = meta[o + 7], off = meta[o + 11], len = meta[o + 12];
+  if (len <= 0) continue;
+  if (c7 === 3005 && len === 5) {{
+    addPt(st, geo[off] + geo[off+2], geo[off+1]);
+    addPt(st, geo[off] - geo[off+2], geo[off+1]);
+    addPt(st, geo[off], geo[off+1] + geo[off+3]);
+    addPt(st, geo[off], geo[off+1] - geo[off+3]);
+  }} else if (c7 === 3004 && len === 11) {{
+    addPt(st, geo[off+5], geo[off+6]);
+    addPt(st, geo[off+7], geo[off+8]);
+  }} else if (len >= 2) {{
+    const x0 = geo[off], y0 = geo[off+1], x1 = geo[off+(len-1)*2], y1 = geo[off+(len-1)*2+1];
+    const mid = Math.floor(len / 2);
+    addPt(st, geo[off + mid*2], geo[off + mid*2 + 1]);
+    if (len === 2) {{
+      addPt(st, x0 + (x1 - x0) * 0.25, y0 + (y1 - y0) * 0.25);
+      addPt(st, x0 + (x1 - x0) * 0.75, y0 + (y1 - y0) * 0.75);
+    }} else {{
+      const q1 = Math.floor(len / 4), q3 = Math.floor((len * 3) / 4);
+      addPt(st, geo[off + q1*2], geo[off + q1*2 + 1]);
+      addPt(st, geo[off + q3*2], geo[off + q3*2 + 1]);
+    }}
+  }}
+}}
+const ff = render.facetFaces(CFG.survivors, {{ curveChordTolerance: 0.02 }});
+const pos = ff.faces && ff.faces.positions ? ff.faces.positions : [];
+const posOff = ff.faces && ff.faces.positionOffsets ? ff.faces.positionOffsets : [];
+const scaleY = lh / CFG.camH;
+let uMinX = 1e9, uMaxX = -1e9, uMinY = 1e9, uMaxY = -1e9;
+for (let b = 0; b < CFG.survivors.length; b++) {{
+  const st = perBody.get(CFG.survivors[b]);
+  const s = posOff[b] || 0;
+  const e = (b + 1 < posOff.length) ? posOff[b + 1] : pos.length;
+  const nV = Math.floor((e - s) / 3);
+  const vStep = nV > 160 ? Math.floor(nV / 160) : 1;
+  for (let i = 0; i < nV; i++) {{
+    const o = s + i * 3;
+    const dx = pos[o] - tgt[0], dy = pos[o+1] - tgt[1], dz = pos[o+2] - tgt[2];
+    const cx = dx*x[0] + dy*x[1] + dz*x[2];
+    const cy = dx*y[0] + dy*y[1] + dz*y[2];
+    if (cx < uMinX) uMinX = cx; if (cx > uMaxX) uMaxX = cx;
+    if (cy < uMinY) uMinY = cy; if (cy > uMaxY) uMaxY = cy;
+    if (i % vStep === 0) {{
+      const sx = lw * 0.5 + cx * scaleY;
+      const sy = lh * 0.5 - cy * scaleY;
+      if (sx >= 2 && sx < lw - 2 && sy >= 2 && sy < lh - 2) {{
+        st.vpts.push([Math.round(sx), Math.round(sy)]);
+      }}
+    }}
+  }}
+}}
+capture({{
+  label: "isolate_verify",
+  bodies: CFG.survivors,
+  camera: {{ direction: CFG.dir, up: CFG.up }},
+  projection: "orthographic",
+  margin: 0.0,
+  width: CFG.capW,
+  height: CFG.capH,
+  background: "transparent",
+  shading: "viewport"
+}});
+const bodyEdges = [];
+for (const [id, st] of perBody.entries()) {{
+  if (st.pts.length > 0) {{
+    bodyEdges.push({{ id, pts: st.pts, vpts: st.vpts, box: [st.minX, st.minY, st.maxX, st.maxY] }});
+  }}
+}}
+return {{ bodyEdges, unionCamBox: [uMinX, uMinY, uMaxX, uMaxY] }};"#
+        );
+
+        let (st2_reply, st2_imgs) = self
+            .call_tool_with_images(
+                "execute",
+                json!({
+                    "code": stage2_code,
+                    "preview": true,
+                    "description": "Verify isolated bodies against live viewport edges"
+                }),
+            )
+            .ok()?;
+        let st2_val = st2_reply.get("value")?;
+        let body_edges = st2_val.get("bodyEdges").and_then(|v| v.as_array())?;
+
+        let mut live_edge = vec![0u8; lw * lh];
+        for y in 1..(lh - 1) {
+            let row = y * lw * 4;
+            for x in 1..(lw - 1) {
+                let i = row + x * 4;
+                let a = live_rgba[i + 3];
+                if a < 30 {
+                    continue;
+                }
+                let lum = 0.299 * (live_rgba[i] as f32)
+                    + 0.587 * (live_rgba[i + 1] as f32)
+                    + 0.114 * (live_rgba[i + 2] as f32);
+                let a_min = live_rgba[i - 4 + 3]
+                    .min(live_rgba[i + 4 + 3])
+                    .min(live_rgba[i - lw * 4 + 3])
+                    .min(live_rgba[i + lw * 4 + 3]);
+                let lum_l = 0.299 * (live_rgba[i - 4] as f32)
+                    + 0.587 * (live_rgba[i - 4 + 1] as f32)
+                    + 0.114 * (live_rgba[i - 4 + 2] as f32);
+                let lum_r = 0.299 * (live_rgba[i + 4] as f32)
+                    + 0.587 * (live_rgba[i + 4 + 1] as f32)
+                    + 0.114 * (live_rgba[i + 4 + 2] as f32);
+                let lum_u = 0.299 * (live_rgba[i - lw * 4] as f32)
+                    + 0.587 * (live_rgba[i - lw * 4 + 1] as f32)
+                    + 0.114 * (live_rgba[i - lw * 4 + 2] as f32);
+                let lum_d = 0.299 * (live_rgba[i + lw * 4] as f32)
+                    + 0.587 * (live_rgba[i + lw * 4 + 1] as f32)
+                    + 0.114 * (live_rgba[i + lw * 4 + 2] as f32);
+                let grad = (lum_r - lum_l).abs().max((lum_d - lum_u).abs());
+                if lum < 36.0 || a_min < 128 || grad > 35.0 {
+                    live_edge[y * lw + x] = 1;
+                }
+            }
+        }
+        let has_live_edge = |px: f64, py: f64, rad: isize| -> bool {
+            let ix = px.round() as isize;
+            let iy = py.round() as isize;
+            for dy in -rad..=rad {
+                let yy = iy + dy;
+                if yy < 0 || yy >= lh as isize {
+                    continue;
+                }
+                let row = (yy as usize) * lw;
+                for dx in -rad..=rad {
+                    let xx = ix + dx;
+                    if xx >= 0 && xx < lw as isize && live_edge[row + (xx as usize)] != 0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let cand_decoded = st2_imgs.first().and_then(|b64| decode_png_rgba_b64(b64));
+        let union_cam_box = st2_val.get("unionCamBox").and_then(|v| v.as_array()).and_then(|a| {
+            if a.len() >= 4 {
+                Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?])
+            } else {
+                None
+            }
+        });
+        let cand_alpha_box = cand_decoded.as_ref().map(|(cw, ch, crgba)| {
+            let (mut x0, mut y0, mut x1, mut y1) = (*cw, *ch, 0usize, 0usize);
+            for y in 0..*ch {
+                let row = y * cw * 4;
+                for x in 0..*cw {
+                    if crgba[row + x * 4 + 3] > 10 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            (x0, y0, x1, y1)
+        });
+
+        let dark_density = |rgba: &[u8], w: usize, h: usize, x0: f64, y0: f64, x1: f64, y1: f64| -> (f64, usize) {
+            let ix0 = (x0.floor() as isize).clamp(0, w as isize - 1) as usize;
+            let iy0 = (y0.floor() as isize).clamp(0, h as isize - 1) as usize;
+            let ix1 = (x1.ceil() as isize).clamp(0, w as isize - 1) as usize;
+            let iy1 = (y1.ceil() as isize).clamp(0, h as isize - 1) as usize;
+            let mut tot = 0usize;
+            let mut dark = 0usize;
+            for y in iy0..=iy1 {
+                let row = y * w * 4;
+                for x in ix0..=ix1 {
+                    let i = row + x * 4;
+                    let a = rgba[i + 3];
+                    tot += 1;
+                    if a > 100 {
+                        let lum = 0.299 * (rgba[i] as f32)
+                            + 0.587 * (rgba[i + 1] as f32)
+                            + 0.114 * (rgba[i + 2] as f32);
+                        if lum < 32.0 {
+                            dark += 1;
+                        }
+                    }
+                }
+            }
+            if tot == 0 { (0.0, 0) } else { (dark as f64 / tot as f64, tot) }
+        };
+
+        let has_live_alpha1 = |px: f64, py: f64| -> bool {
+            let ix = px.round() as isize;
+            let iy = py.round() as isize;
+            for dy in -1..=1 {
+                let yy = iy + dy;
+                if yy < 0 || yy >= lh as isize {
+                    continue;
+                }
+                let row = (yy as usize) * lw * 4;
+                for dx in -1..=1 {
+                    let xx = ix + dx;
+                    if xx >= 0 && xx < lw as isize && live_rgba[row + (xx as usize) * 4 + 3] > 10 {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let scale_live = (lh as f64) / cam_h;
+        let mut verified: Vec<i64> = Vec::new();
+        for entry in body_edges {
+            let Some(bid) = entry.get("id").and_then(|v| v.as_i64()) else { continue };
+            let Some(pts) = entry.get("pts").and_then(|v| v.as_array()) else { continue };
+            if pts.is_empty() {
+                continue;
+            }
+            // Check 1: full-res 1px alpha containment on all sampled mesh vertices
+            if let Some(vpts) = entry.get("vpts").and_then(|v| v.as_array()) {
+                let mut v_out = 0usize;
+                for vp in vpts {
+                    if let Some(pa) = vp.as_array() {
+                        if let (Some(px), Some(py)) = (pa.first().and_then(|v| v.as_f64()), pa.get(1).and_then(|v| v.as_f64())) {
+                            if !has_live_alpha1(px, py) {
+                                v_out += 1;
+                            }
+                        }
+                    }
+                }
+                if !vpts.is_empty() && v_out * 100 > vpts.len() * 2 {
+                    continue;
+                }
+            }
+            // Check 2: tight 1px CAD edge match on live `screenshot`
+            let mut hits = 0usize;
+            for p in pts {
+                if let Some(pa) = p.as_array() {
+                    if let (Some(px), Some(py)) = (pa.first().and_then(|v| v.as_f64()), pa.get(1).and_then(|v| v.as_f64())) {
+                        if has_live_edge(px, py, 1) {
+                            hits += 1;
+                        }
+                    }
+                }
+            }
+            let hit_ratio = (hits as f64) / (pts.len() as f64);
+            if hit_ratio < 0.72 {
+                continue;
+            }
+
+            // Check 3: for tiny parts (bolts/rivets) sitting right on top of a larger body's crease,
+            // verify that `live` actually shows the same dense dark edge cluster as `cand`!
+            let mut reject_tiny = false;
+            if let (Some(box_arr), Some((cw, ch, crgba)), Some(ub), Some((ax0, ay0, ax1, ay1))) = (
+                entry.get("box").and_then(|v| v.as_array()),
+                cand_decoded.as_ref(),
+                union_cam_box,
+                cand_alpha_box,
+            ) {
+                if box_arr.len() >= 4 && ax1 > ax0 && ay1 > ay0 {
+                    let lx0 = box_arr[0].as_f64().unwrap_or(0.0);
+                    let ly0 = box_arr[1].as_f64().unwrap_or(0.0);
+                    let lx1 = box_arr[2].as_f64().unwrap_or(0.0);
+                    let ly1 = box_arr[3].as_f64().unwrap_or(0.0);
+                    let area_live = (lx1 - lx0).max(1.0) * (ly1 - ly0).max(1.0);
+                    if area_live < 1200.0 {
+                        let (live_dr, _) = dark_density(&live_rgba, lw, lh, lx0 - 1.0, ly0 - 1.0, lx1 + 1.0, ly1 + 1.0);
+                        let b_min_cx = (lx0 - (lw as f64) * 0.5) / scale_live;
+                        let b_max_cx = (lx1 - (lw as f64) * 0.5) / scale_live;
+                        let b_max_cy = ((lh as f64) * 0.5 - ly0) / scale_live;
+                        let b_min_cy = ((lh as f64) * 0.5 - ly1) / scale_live;
+                        let u_span_x = (ub[2] - ub[0]).max(1e-6);
+                        let u_span_y = (ub[3] - ub[1]).max(1e-6);
+                        let c_span_x = (ax1 - ax0) as f64;
+                        let c_span_y = (ay1 - ay0) as f64;
+                        let cx0 = (ax0 as f64) + ((b_min_cx - ub[0]) / u_span_x) * c_span_x;
+                        let cx1 = (ax0 as f64) + ((b_max_cx - ub[0]) / u_span_x) * c_span_x;
+                        let cy0 = (ay0 as f64) + ((ub[3] - b_max_cy) / u_span_y) * c_span_y;
+                        let cy1 = (ay0 as f64) + ((ub[3] - b_min_cy) / u_span_y) * c_span_y;
+                        let (cand_dr, _) = dark_density(crgba, *cw, *ch, cx0 - 1.0, cy0 - 1.0, cx1 + 1.0, cy1 + 1.0);
+                        if cand_dr > 0.30 && live_dr < cand_dr * 0.72 {
+                            reject_tiny = true;
+                        }
+                    }
+                }
+            }
+            if !reject_tiny {
+                verified.push(bid);
+            }
+        }
+
+        if verified.is_empty() {
+            Some(survivors)
+        } else {
+            Some(verified)
+        }
     }
 
     #[allow(dead_code)]
     pub fn status_info(&mut self) -> Result<(CameraState, Option<String>, Option<String>), String> {
         self.status_frame_info().map(|(cam, _, fp, ac)| (cam, fp, ac))
+    }
+
+    /// If Plasticity currently has an unconfirmed interactive command open (e.g. `move-item`),
+    /// notify the UI with a friendly live countdown and safely poll `status()` for up to 10 seconds
+    /// until the user confirms (Enter / OK / Right-click) or cancels (Esc) in Plasticity.
+    pub fn ensure_plasticity_ready(&mut self) -> Result<(), String> {
+        let (_, _, _, mut active_cmd, _, _) = self.status_frame_info_full()?;
+        let Some(first_cmd) = active_cmd.clone() else {
+            return Ok(());
+        };
+        const MAX_WAIT_SECS: usize = 10;
+        if let Some(ref notify) = self.wait_notifier {
+            notify(&format!("{}|{}", first_cmd, MAX_WAIT_SECS));
+        }
+        let mut last_secs = MAX_WAIT_SECS;
+        let mut last_cmd = first_cmd;
+        // Poll every 250ms for up to 10 seconds (40 ticks) so UI never feels stuck
+        for tick in 1..=(MAX_WAIT_SECS * 4) {
+            std::thread::sleep(Duration::from_millis(250));
+            match self.status_frame_info_full() {
+                Ok((_, _, _, ac, _, _)) => {
+                    active_cmd = ac;
+                    match active_cmd {
+                        None => return Ok(()),
+                        Some(ref cur) => {
+                            let rem = MAX_WAIT_SECS.saturating_sub(tick / 4).max(1);
+                            if cur != &last_cmd || rem != last_secs {
+                                last_cmd = cur.clone();
+                                last_secs = rem;
+                                if let Some(ref notify) = self.wait_notifier {
+                                    notify(&format!("{}|{}", cur, rem));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(cmd) = active_cmd {
+            return Err(format!(
+                "Plasticity 里的操作（{}）尚未结束，请切回 Plasticity 点 OK / 按回车确认或按 Esc 取消后再点捕捉",
+                cmd
+            ));
+        }
+        Ok(())
     }
 
     pub fn ping_and_camera(&mut self) -> Result<CameraState, String> {
@@ -662,6 +1300,7 @@ return {
     }
 
     pub fn sync_camera(&mut self, view_mode: &str, cam: &CameraState) -> Result<String, String> {
+        self.ensure_plasticity_ready()?;
         // 1. Explicit named view button (front/back/left/right/top/bottom/iso/isoTL/isoBL/isoBR)
         if view_mode != "current" {
             let (named, label, _) = resolve_named_view(view_mode, cam);
@@ -920,7 +1559,9 @@ return {
         opts: &HiddenLineOptions,
         snapshot_index: usize,
     ) -> Result<LineArtSnapshot, String> {
-        let (live_cam, aspect, _, _) = self.status_frame_info()?;
+        self.ensure_plasticity_ready()?;
+        let (live_cam, aspect, _, _, has_sel, vp_vis) = self.status_frame_info_full()?;
+        let isolated_ids = self.detect_isolated_body_ids(&live_cam, has_sel, vp_vis);
         let frame_h = 1080.0_f64;
         let frame_w = (frame_h * aspect.clamp(0.5, 4.0)).round();
         let stored_cam = if opts.selected_views.is_empty() {
@@ -954,6 +1595,7 @@ return {
         let cfg = json!({
             "viewMode": if opts.selected_views.is_empty() { "current" } else { "multi" },
             "selectedViews": opts.selected_views,
+            "forcedBodyIds": isolated_ids,
             "frameWidth": frame_w,
             "frameHeight": frame_h,
             "liveCamera": {
@@ -1291,7 +1933,9 @@ return {
         sheet_standard: &str, // "ISO_A3", "ISO_A4", "ANSI_B", "ANSI_A"
         snapshot_index: usize,
     ) -> Result<LineArtSnapshot, String> {
-        let (live_cam, _aspect, file_path, _active_cmd) = self.status_frame_info()?;
+        self.ensure_plasticity_ready()?;
+        let (live_cam, _aspect, file_path, _active_cmd, has_sel, vp_vis) = self.status_frame_info_full()?;
+        let isolated_ids = self.detect_isolated_body_ids(&live_cam, has_sel, vp_vis);
         let doc_title = file_path
             .as_deref()
             .and_then(|p| std::path::Path::new(p).file_stem())
@@ -1311,6 +1955,7 @@ return {
             "standard": sheet_standard,
             "sheetLabel": sheet_label,
             "isAnsi": is_ansi,
+            "forcedBodyIds": isolated_ids,
             "sheetW": sheet_w_mm * 4.0, // 4 px/mm high-res SVG units
             "sheetH": sheet_h_mm * 4.0,
             "sheetWMm": sheet_w_mm,
@@ -1471,6 +2116,22 @@ fn encode_b64_bytes(data: &[u8]) -> String {
     out
 }
 
+fn decode_png_rgba_b64(b64: &str) -> Option<(usize, usize, Vec<u8>)> {
+    let bytes = decode_b64_bytes(b64)?;
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    let w = info.width as usize;
+    let h = info.height as usize;
+    buf.truncate(info.buffer_size());
+    Some((w, h, buf))
+}
+
 /// Crop a transparent shaded PNG to its exact non-transparent silhouette bounding box
 /// so it aligns pixel-for-pixel with the tight vector line-art bounding box.
 fn crop_transparent_png_b64(b64: &str) -> Option<String> {
@@ -1591,10 +2252,13 @@ if (subTopols.length > 0) {
   }
 }
 
-const selectionMode = selectedSet.size > 0 ? "selected" : "all";
-let candidateBodyIds = selectionMode === "selected"
+const hasForced = Array.isArray(CONFIG.forcedBodyIds) && CONFIG.forcedBodyIds.length > 0;
+const selectionMode = selectedSet.size > 0 ? "selected" : (hasForced ? "isolated" : "all");
+let candidateBodyIds = selectedSet.size > 0
   ? Array.from(selectedSet)
-  : [...scene.solids, ...scene.sheets].filter(id => !isEffectivelyHidden(id));
+  : (hasForced
+      ? CONFIG.forcedBodyIds.filter(id => !isEffectivelyHidden(id))
+      : [...scene.solids, ...scene.sheets].filter(id => !isEffectivelyHidden(id)));
 
 if (candidateBodyIds.length === 0) {
   return { error: "EMPTY_SCENE", message: "Plasticity 当前场景中没有可见实体。" };
@@ -2704,12 +3368,15 @@ if (subTopols.length > 0) {
 }
 
 const solidSet = new Set(scene.solids);
-const selectionMode = selectedSet.size > 0 ? "selected" : "all";
-let bodyIds = selectionMode === "selected"
+const hasForced = Array.isArray(CONFIG.forcedBodyIds) && CONFIG.forcedBodyIds.length > 0;
+const selectionMode = selectedSet.size > 0 ? "selected" : (hasForced ? "isolated" : "all");
+let bodyIds = selectedSet.size > 0
   ? Array.from(selectedSet).filter(id => solidSet.has(id))
-  : scene.solids.filter(id => !isEffectivelyHidden(id));
+  : (hasForced
+      ? CONFIG.forcedBodyIds.filter(id => !isEffectivelyHidden(id))
+      : scene.solids.filter(id => !isEffectivelyHidden(id)));
 if (bodyIds.length === 0) {
-  bodyIds = selectionMode === "selected"
+  bodyIds = selectedSet.size > 0
     ? Array.from(selectedSet)
     : [...scene.solids, ...scene.sheets].filter(id => !isEffectivelyHidden(id));
 }
