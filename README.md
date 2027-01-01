@@ -35,6 +35,7 @@
    - **02 / 03 统一线宽 + Plasticity 材质色开关**：`02_Sharp_Edges` 与 `03_Smooth_Tangent` 统一为完全一致的线宽（默认 `1.8`）；关闭「启用颜色」时统一输出深黑色（`#18181B`），开启「启用颜色」时保持相同线宽并自动读取 Plasticity 里对应零件的材质颜色。
    - **2D 工程图幅文字与标题栏完整导入 Affinity（v2.0.1 修复）**：导出 `ISO A3 / A4`、`ANSI B / A` 四视图工程图幅到 Affinity 时，自动保留完整的 `00_Sheet_Frame` 图框、分区标号（`1–6` / `A–D`）、视图名称比例与右下角标题栏可编辑文字，并同步支持 `01_Silhouette` 置底、`02/03` 统一线宽与 Plasticity 材质色开关。
    - **Plasticity 独显模式（Isolate）自动识别 & 未确认操作安全倒计时等待（v2.0.2 新增）**：在 Plasticity 中开启独显（`.`）且未选中物体时，自动只为屏幕上独显的模型生成线稿（若单独选中其中某零件则优先只出选中件）；当 Plasticity 中有未确认的移动/旋转/倒角等操作时，不再直接报错，改为显示 10 秒倒计时提示并在你确认或取消后自动继续出图。
+   - **2D 工程图四视图独立嵌套分组 & 单条闭合外轮廓曲线（v2.0.3 新增）**：`ISO A3 / A4`、`ANSI B / A` 工程图现在完全遵循三层嵌套打组（`PLASTILINE_Sheet_Views` → `View_Front` / `View_Left` / `View_Top` / `View_Isometric` → 各视图内部 `01_Silhouette` 置底、`04`、`03`、`02` 向上排列），并且四个视图各自独立合并为 **1 条带 `Z` 闭合标记的完整外轮廓曲线**，导进 Affinity 后可对任意单个视图一键填底色，同时完整保留 `00_Sheet_Frame` 图框与全部文字。
 
 ---
 
@@ -173,6 +174,7 @@ In a traditional workflow, you have to repeatedly export hidden-line SVGs one vi
    - **Unified `02` / `03` Stroke Weight + Plasticity Material Colors**: `02_Sharp_Edges` and `03_Smooth_Tangent` now share an identical stroke weight (`1.8` default). With **Use colors** OFF, both render in uniform dark black (`#18181B`); with **Use colors** ON, both keep the exact same `1.8` weight while automatically adopting each part's Plasticity material color.
    - **Complete 2D Engineering Sheet Title Blocks & Text in Affinity (Fixed in v2.0.1)**: Exporting `ISO A3 / A4` or `ANSI B / A` 4-view engineering sheets to Affinity now opens the full layered SVG with `00_Sheet_Frame` borders, zone ticks (`1–6` / `A–D`), view labels, and editable title block text intact, alongside v2.0.0 bottom-pinned `01_Silhouette` and Plasticity material color toggle support.
    - **Plasticity Isolate Mode Detection & Safe Busy-Command Auto-Wait (New in v2.0.2)**: When Plasticity is in Isolate Mode (`.`) with nothing selected, PLASTILINE automatically detects and captures only the isolated bodies on screen (while still prioritizing explicit selection when a single body is picked). If Plasticity has an unconfirmed interactive command open (e.g. `move-item`), PLASTILINE now displays a friendly 10-second countdown and automatically resumes once you confirm or cancel in Plasticity.
+   - **2D Engineering Sheet Per-View Nested Grouping & Single Closed Outer Silhouettes (New in v2.0.3)**: `ISO A3 / A4` and `ANSI B / A` 4-view engineering sheets now follow the same 3-level nested hierarchy (`PLASTILINE_Sheet_Views` → `View_Front` / `View_Left` / `View_Top` / `View_Isometric` → bottom-pinned `01_Silhouette`, `04_Hidden_Dashed`, `03_Smooth_Tangent`, `02_Sharp_Edges`), with each of the 4 views independently merged into **one single `Z`-closed outer silhouette curve** for instant per-view solid fill in Affinity while keeping `00_Sheet_Frame` borders and title block text intact.
 
 ---
 

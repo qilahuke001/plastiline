@@ -2018,33 +2018,159 @@ return {
             val.pointer("/meta/bboxMm/2").and_then(|v| v.as_f64()).unwrap_or(0.0),
         ];
 
-        let parse_pls = |ptr: &str| -> Vec<Vec<Pt2>> {
-            val.pointer(ptr)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|pl| {
-                            let pts: Vec<Pt2> = pl
-                                .as_array()?
-                                .iter()
-                                .filter_map(|p| {
-                                    let pa = p.as_array()?;
-                                    Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
-                                })
-                                .collect();
-                            if pts.len() >= 2 { Some(pts) } else { None }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+        let parse_pls_and_cols = |v_opt: Option<&Value>, c_opt: Option<&Value>| -> (Vec<Vec<Pt2>>, Vec<Option<[u8; 3]>>) {
+            let mut pls = Vec::new();
+            let mut cols = Vec::new();
+            let col_arr = c_opt.and_then(|v| v.as_array());
+            if let Some(arr) = v_opt.and_then(|v| v.as_array()) {
+                for (i, pl) in arr.iter().enumerate() {
+                    if let Some(pts_arr) = pl.as_array() {
+                        let pts: Vec<Pt2> = pts_arr
+                            .iter()
+                            .filter_map(|p| {
+                                let pa = p.as_array()?;
+                                Some([pa.first()?.as_f64()?, pa.get(1)?.as_f64()?])
+                            })
+                            .collect();
+                        if pts.len() >= 2 {
+                            let rgb = col_arr
+                                .and_then(|ca| ca.get(i))
+                                .and_then(|cv| cv.as_str())
+                                .and_then(crate::lineart::parse_hex_rgb);
+                            pls.push(pts);
+                            cols.push(rgb);
+                        }
+                    }
+                }
+            }
+            (pls, cols)
         };
 
-        let layers = LineLayers {
-            silhouette: parse_pls("/preview/silhouette"),
-            sharp: parse_pls("/preview/sharp"),
-            smooth: parse_pls("/preview/smooth"),
-            hidden: parse_pls("/preview/hidden"),
-            ..Default::default()
+        let mut sub_views: Vec<SubViewLayers> = val
+            .get("subViews")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|sv| {
+                        let name = sv.get("name")?.as_str()?.to_string();
+                        let lyr = sv.get("layers")?;
+                        let clyr = sv.get("colors");
+                        let (s_p, s_c) = parse_pls_and_cols(lyr.get("silhouette"), clyr.and_then(|c| c.get("silhouette")));
+                        let (sh_p, sh_c) = parse_pls_and_cols(lyr.get("sharp"), clyr.and_then(|c| c.get("sharp")));
+                        let (sm_p, sm_c) = parse_pls_and_cols(lyr.get("smooth"), clyr.and_then(|c| c.get("smooth")));
+                        let (h_p, h_c) = parse_pls_and_cols(lyr.get("hidden"), clyr.and_then(|c| c.get("hidden")));
+                        Some(SubViewLayers {
+                            name,
+                            layers: LineLayers {
+                                silhouette: s_p,
+                                sharp: sh_p,
+                                smooth: sm_p,
+                                hidden: h_p,
+                                silhouette_colors: s_c,
+                                sharp_colors: sh_c,
+                                smooth_colors: sm_c,
+                                hidden_colors: h_c,
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Run V4 single-closed-curve whole-model outer silhouette extraction independently on EACH of the 4 sheet views!
+        let sheet_w = sheet_w_mm * 4.0;
+        let sheet_h = sheet_h_mm * 4.0;
+        let mut layers = LineLayers::default();
+        // Keep the simple sheet border polylines in `layers.smooth` for in-app preview canvas
+        let (frame_pls, _) = parse_pls_and_cols(val.pointer("/preview/frame"), None);
+        for fp in frame_pls {
+            layers.smooth.push(fp);
+            layers.smooth_colors.push(None);
+        }
+        for sv in &mut sub_views {
+            crate::lineart::reclassify_whole_model_outer_silhouette(&mut sv.layers);
+            layers.silhouette.extend(sv.layers.silhouette.iter().cloned());
+            layers.silhouette_colors.extend(sv.layers.silhouette_colors.iter().copied());
+            layers.sharp.extend(sv.layers.sharp.iter().cloned());
+            layers.sharp_colors.extend(sv.layers.sharp_colors.iter().copied());
+            layers.smooth.extend(sv.layers.smooth.iter().cloned());
+            layers.smooth_colors.extend(sv.layers.smooth_colors.iter().copied());
+            layers.hidden.extend(sv.layers.hidden.iter().cloned());
+            layers.hidden_colors.extend(sv.layers.hidden_colors.iter().copied());
+        }
+
+        // Rebuild complete nested-group SVG:
+        // 00_Sheet_Frame (borders, ticks, view labels, title block text)
+        // + PLASTILINE_Sheet_Views -> View_Front / View_Left / View_Top / View_Isometric
+        //   -> bottom-to-top: 01_Silhouette (1 single Z-closed curve!) -> 04_Hidden_Dashed -> 03_Smooth_Tangent -> 02_Sharp_Edges
+        let rebuilt_svg = if let Some(frame_svg) = val.get("frameSvg").and_then(|v| v.as_str()) {
+            let col_sil = "#09090B";
+            let col_inner = "#18181B";
+            let col_hid = "#9CA3AF";
+            let inner_w = opts.visible_stroke.max(0.4);
+            let sil_w = opts.silhouette_stroke.max(0.55);
+            let dash_str = format!("{:.1} {:.1}", opts.dash_length, opts.dash_gap);
+
+            let mut out = String::with_capacity(svg.len() + 2048);
+            out.push_str("<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V4 -->\n");
+            out.push_str(&format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+                sheet_w, sheet_h, sheet_w, sheet_h
+            ));
+            out.push_str(&format!(
+                "  <rect id=\"Canvas_Background\" x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"#FFFFFF\"/>\n",
+                sheet_w, sheet_h
+            ));
+            out.push_str(frame_svg);
+            if !frame_svg.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("  <g id=\"PLASTILINE_Sheet_Views\">\n");
+            for sv in &sub_views {
+                out.push_str(&format!("    <g id=\"{}\">\n", sv.name));
+                let specs: [(&str, &Vec<Vec<Pt2>>, &[Option<[u8; 3]>], &str, f32, Option<&str>, bool); 4] = [
+                    ("01_Silhouette", &sv.layers.silhouette, &[], col_sil, sil_w, None, false),
+                    ("04_Hidden_Dashed", &sv.layers.hidden, &sv.layers.hidden_colors, col_hid, if opts.hidden_enabled { opts.hidden_stroke } else { 0.0 }, Some(dash_str.as_str()), true),
+                    ("03_Smooth_Tangent", &sv.layers.smooth, &sv.layers.smooth_colors, col_inner, inner_w, None, true),
+                    ("02_Sharp_Edges", &sv.layers.sharp, &sv.layers.sharp_colors, col_inner, inner_w, None, true),
+                ];
+                for (gid, pls, cols, stroke, w, dash, allow_col) in specs {
+                    if pls.is_empty() || w <= 0.0 {
+                        continue;
+                    }
+                    let dash_attr = dash.map(|d| format!(" stroke-dasharray=\"{}\"", d)).unwrap_or_default();
+                    out.push_str(&format!(
+                        "      <g id=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.2}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}>\n",
+                        gid, stroke, w, dash_attr
+                    ));
+                    for (idx, pl) in pls.iter().enumerate() {
+                        if pl.len() < 2 {
+                            continue;
+                        }
+                        let ydown: Vec<Pt2> = pl.iter().map(|p| [p[0], sheet_h - p[1]]).collect();
+                        let d = crate::lineart::polyline_to_smooth_svg_path(&ydown);
+                        if !d.is_empty() {
+                            let pcol = if allow_col {
+                                cols.get(idx)
+                                    .copied()
+                                    .flatten()
+                                    .map(|[r, g, b]| format!(" data-pcol=\"#{:02X}{:02X}{:02X}\"", r, g, b))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            out.push_str(&format!("        <path d=\"{}\"{}/>\n", d, pcol));
+                        }
+                    }
+                    out.push_str("      </g>\n");
+                }
+                out.push_str("    </g>\n");
+            }
+            out.push_str("  </g>\n");
+            out.push_str("</svg>\n");
+            out
+        } else {
+            svg
         };
 
         let dur = SystemTime::now()
@@ -2066,9 +2192,9 @@ return {
             body_count,
             edge_count,
             selection_mode,
-            raw_native_svg: Some(svg),
+            raw_native_svg: Some(rebuilt_svg),
             shaded_overlays: Vec::new(),
-            sub_views: Vec::new(),
+            sub_views,
             layers,
         })
     }
@@ -3459,16 +3585,16 @@ const qH = drawAreaH * 0.5;
 
 const viewDefs = CONFIG.isAnsi
   ? [
-      { key: "top",   label: "TOP VIEW",   dir: [0,0,1],    up: [0,1,0], cx: innerL + qW*0.5, cy: innerT + qH*0.5 },
-      { key: "iso",   label: "ISOMETRIC",  dir: [d3,-d3,d3],up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*0.5 },
-      { key: "front", label: "FRONT VIEW", dir: [0,-1,0],   up: [0,0,1], cx: innerL + qW*0.5, cy: innerT + qH*1.5 },
-      { key: "right", label: "RIGHT VIEW", dir: [1,0,0],    up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*1.5 },
+      { key: "top",   groupId: "View_Top",       label: "TOP VIEW",   dir: [0,0,1],    up: [0,1,0], cx: innerL + qW*0.5, cy: innerT + qH*0.5 },
+      { key: "iso",   groupId: "View_Isometric", label: "ISOMETRIC",  dir: [d3,-d3,d3],up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*0.5 },
+      { key: "front", groupId: "View_Front",     label: "FRONT VIEW", dir: [0,-1,0],   up: [0,0,1], cx: innerL + qW*0.5, cy: innerT + qH*1.5 },
+      { key: "right", groupId: "View_Right",     label: "RIGHT VIEW", dir: [1,0,0],    up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*1.5 },
     ]
   : [
-      { key: "front", label: "FRONT VIEW", dir: [0,-1,0],   up: [0,0,1], cx: innerL + qW*0.5, cy: innerT + qH*0.5 },
-      { key: "left",  label: "LEFT VIEW",  dir: [-1,0,0],   up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*0.5 },
-      { key: "top",   label: "TOP VIEW",   dir: [0,0,1],    up: [0,1,0], cx: innerL + qW*0.5, cy: innerT + qH*1.5 },
-      { key: "iso",   label: "ISOMETRIC",  dir: [d3,-d3,d3],up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*1.5 },
+      { key: "front", groupId: "View_Front",     label: "FRONT VIEW", dir: [0,-1,0],   up: [0,0,1], cx: innerL + qW*0.5, cy: innerT + qH*0.5 },
+      { key: "left",  groupId: "View_Left",      label: "LEFT VIEW",  dir: [-1,0,0],   up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*0.5 },
+      { key: "top",   groupId: "View_Top",       label: "TOP VIEW",   dir: [0,0,1],    up: [0,1,0], cx: innerL + qW*0.5, cy: innerT + qH*1.5 },
+      { key: "iso",   groupId: "View_Isometric", label: "ISOMETRIC",  dir: [d3,-d3,d3],up: [0,0,1], cx: innerL + qW*1.5, cy: innerT + qH*1.5 },
     ];
 
 // Unified standard engineering scale across all 4 views
@@ -3490,7 +3616,8 @@ const ndcToPx = S * pxPerMeter;
 const f2 = (v) => (Math.round(v * 100) / 100);
 
 const svgPaths = { silhouette: [], sharp: [], smooth: [], hidden: [] };
-const preview = { silhouette: [], sharp: [], smooth: [], hidden: [] };
+const preview = { silhouette: [], sharp: [], smooth: [], hidden: [], frame: [] };
+const viewResults = [];
 
 // Extract Plasticity per-body (or ancestor group) material color once for all target bodies
 const bodyColorMap = new Map();
@@ -3511,12 +3638,12 @@ for (const bid of bodyIds) {
   if (col) bodyColorMap.set(bid, col);
 }
 
-// Add outer + inner sheet frame to preview.smooth so preview canvas shows the ISO/ANSI border!
-preview.smooth.push([
+// Add outer + inner sheet frame to preview.frame so preview canvas shows the ISO/ANSI border without contaminating view outer-silhouette extraction!
+preview.frame.push([
   [f2(innerL), f2(H - innerT)], [f2(innerR), f2(H - innerT)],
   [f2(innerR), f2(H - innerB)], [f2(innerL), f2(H - innerB)], [f2(innerL), f2(H - innerT)]
 ]);
-preview.smooth.push([
+preview.frame.push([
   [f2(innerR - tbW), f2(H - innerB)], [f2(innerR - tbW), f2(H - (innerB - tbH))],
   [f2(innerR), f2(H - (innerB - tbH))]
 ]);
@@ -3812,6 +3939,8 @@ function buildViewExteriorMask(viewMat, invS, cx, cy, pxScale, visPolylines) {
 
 const convCache = new Map();
 for (const vd of viewDefs) {
+  const vPreview = { silhouette: [], sharp: [], smooth: [], hidden: [] };
+  const vColors = { silhouette: [], sharp: [], smooth: [], hidden: [] };
   const dir = norm3(vd.dir);
   const eye = [target[0] + dir[0]*camDist, target[1] + dir[1]*camDist, target[2] + dir[2]*camDist];
   const viewMat = camWorldCol(eye, target, vd.up);
@@ -3944,12 +4073,19 @@ for (const vd of viewDefs) {
   }
 
   const extMask = buildViewExteriorMask(viewMat, 1.0 / S, vd.cx, H - vd.cy, ndcToPx, visPolylines);
+  const pushView = (lyr, dStr, pts, colVal) => {
+    svgPaths[lyr].push({ d: dStr, col: colVal });
+    edgeCount++;
+    if (pts && pts.length >= 2) {
+      preview[lyr].push(pts);
+      vPreview[lyr].push(pts);
+      vColors[lyr].push(colVal);
+    }
+  };
   for (const it of rawItems) {
     const col = it.curveColor || null;
     if (!extMask || it.rawLayer === "hidden" || !it.pts || it.pts.length < 2) {
-      svgPaths[it.rawLayer].push({ d: it.dStr, col });
-      edgeCount++;
-      if (it.pts && it.pts.length >= 2) preview[it.rawLayer].push(it.pts);
+      pushView(it.rawLayer, it.dStr, it.pts, col);
       continue;
     }
     const scale = extMask.scale;
@@ -3975,13 +4111,9 @@ for (const vd of viewDefs) {
     }
     const innerLayer = it.isSmoothCand ? "smooth" : "sharp";
     if (extCount === nSeg) {
-      svgPaths.silhouette.push({ d: it.dStr, col: null });
-      edgeCount++;
-      preview.silhouette.push(it.pts);
+      pushView("silhouette", it.dStr, it.pts, null);
     } else if (extCount === 0) {
-      svgPaths[innerLayer].push({ d: it.dStr, col });
-      edgeCount++;
-      preview[innerLayer].push(it.pts);
+      pushView(innerLayer, it.dStr, it.pts, col);
     } else {
       let runStart = 0;
       while (runStart < nSeg) {
@@ -3993,83 +4125,85 @@ for (const vd of viewDefs) {
           let subD = `M${f2(subPts[0][0])} ${f2(H - subPts[0][1])}`;
           for (let j = 1; j < subPts.length; j++) subD += ` L${f2(subPts[j][0])} ${f2(H - subPts[j][1])}`;
           const lyr = fv ? "silhouette" : innerLayer;
-          svgPaths[lyr].push({ d: subD, col: fv ? null : col });
-          edgeCount++;
-          preview[lyr].push(subPts);
+          pushView(lyr, subD, subPts, fv ? null : col);
         }
         runStart = runEnd;
       }
     }
   }
+  viewResults.push({ name: vd.groupId, layers: vPreview, colors: vColors });
 }
 
 const esc = (s) => String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 const dimStr = `${(sizeX*1000).toFixed(1)} x ${(sizeY*1000).toFixed(1)} x ${(sizeZ*1000).toFixed(1)} MM`;
 const projLabel = CONFIG.isAnsi ? "THIRD ANGLE (ANSI)" : "FIRST ANGLE (ISO)";
 
-const lines = [];
-lines.push(`<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V2 -->`);
-lines.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
-lines.push(`  <rect id="Canvas_Background" x="0" y="0" width="${W}" height="${H}" fill="#FFFFFF"/>`);
-
+const frameLines = [];
 // 00_Sheet_Frame: ISO / ANSI Background Sheet Border, Zone Ticks, Title Block, Projection Symbol & View Labels
-lines.push(`  <g id="00_Sheet_Frame" font-family="Segoe UI, Arial, sans-serif">`);
-lines.push(`    <rect x="2" y="2" width="${W-4}" height="${H-4}" fill="none" stroke="#CBD5E1" stroke-width="1"/>`);
-lines.push(`    <rect x="${f2(innerL)}" y="${f2(innerT)}" width="${f2(innerW)}" height="${f2(innerH)}" fill="none" stroke="#0F172A" stroke-width="2.2"/>`);
+frameLines.push(`  <g id="00_Sheet_Frame" font-family="Segoe UI, Arial, sans-serif">`);
+frameLines.push(`    <rect x="2" y="2" width="${W-4}" height="${H-4}" fill="none" stroke="#CBD5E1" stroke-width="1"/>`);
+frameLines.push(`    <rect x="${f2(innerL)}" y="${f2(innerT)}" width="${f2(innerW)}" height="${f2(innerH)}" fill="none" stroke="#0F172A" stroke-width="2.2"/>`);
 
 // Zone reference grid ticks (1-6 horizontal, A-D vertical)
 const cols = 6, rows = 4;
 for (let c = 1; c < cols; c++) {
   const x = innerL + innerW * (c / cols);
-  lines.push(`    <line x1="${f2(x)}" y1="${f2(innerT)}" x2="${f2(x)}" y2="${f2(innerT - 12)}" stroke="#64748B" stroke-width="1"/>`);
-  lines.push(`    <line x1="${f2(x)}" y1="${f2(innerB)}" x2="${f2(x)}" y2="${f2(innerB + 12)}" stroke="#64748B" stroke-width="1"/>`);
+  frameLines.push(`    <line x1="${f2(x)}" y1="${f2(innerT)}" x2="${f2(x)}" y2="${f2(innerT - 12)}" stroke="#64748B" stroke-width="1"/>`);
+  frameLines.push(`    <line x1="${f2(x)}" y1="${f2(innerB)}" x2="${f2(x)}" y2="${f2(innerB + 12)}" stroke="#64748B" stroke-width="1"/>`);
 }
 for (let c = 0; c < cols; c++) {
   const x = innerL + innerW * ((c + 0.5) / cols);
-  lines.push(`    <text x="${f2(x)}" y="${f2(innerT - 10)}" font-size="11" fill="#475569" text-anchor="middle">${c+1}</text>`);
-  lines.push(`    <text x="${f2(x)}" y="${f2(innerB + 18)}" font-size="11" fill="#475569" text-anchor="middle">${c+1}</text>`);
+  frameLines.push(`    <text x="${f2(x)}" y="${f2(innerT - 10)}" font-size="11" fill="#475569" text-anchor="middle">${c+1}</text>`);
+  frameLines.push(`    <text x="${f2(x)}" y="${f2(innerB + 18)}" font-size="11" fill="#475569" text-anchor="middle">${c+1}</text>`);
 }
 const rowChars = ["A", "B", "C", "D"];
 for (let r = 1; r < rows; r++) {
   const y = innerT + innerH * (r / rows);
-  lines.push(`    <line x1="${f2(innerL)}" y1="${f2(y)}" x2="${f2(innerL - 12)}" y2="${f2(y)}" stroke="#64748B" stroke-width="1"/>`);
-  lines.push(`    <line x1="${f2(innerR)}" y1="${f2(y)}" x2="${f2(innerR + 12)}" y2="${f2(y)}" stroke="#64748B" stroke-width="1"/>`);
+  frameLines.push(`    <line x1="${f2(innerL)}" y1="${f2(y)}" x2="${f2(innerL - 12)}" y2="${f2(y)}" stroke="#64748B" stroke-width="1"/>`);
+  frameLines.push(`    <line x1="${f2(innerR)}" y1="${f2(y)}" x2="${f2(innerR + 12)}" y2="${f2(y)}" stroke="#64748B" stroke-width="1"/>`);
 }
 for (let r = 0; r < rows; r++) {
   const y = innerT + innerH * ((r + 0.5) / rows) + 4;
-  lines.push(`    <text x="${f2(innerL - 18)}" y="${f2(y)}" font-size="11" fill="#475569" text-anchor="middle">${rowChars[r]}</text>`);
-  lines.push(`    <text x="${f2(innerR + 16)}" y="${f2(y)}" font-size="11" fill="#475569" text-anchor="middle">${rowChars[r]}</text>`);
+  frameLines.push(`    <text x="${f2(innerL - 18)}" y="${f2(y)}" font-size="11" fill="#475569" text-anchor="middle">${rowChars[r]}</text>`);
+  frameLines.push(`    <text x="${f2(innerR + 16)}" y="${f2(y)}" font-size="11" fill="#475569" text-anchor="middle">${rowChars[r]}</text>`);
 }
 
 // Subtle view quadrant crosshairs & view labels
 for (const vd of viewDefs) {
-  lines.push(`    <text x="${f2(vd.cx)}" y="${f2(vd.cy + qH*0.44)}" font-size="13" font-weight="600" fill="#334155" text-anchor="middle" letter-spacing="1">${vd.label} (${scaleText})</text>`);
+  frameLines.push(`    <text x="${f2(vd.cx)}" y="${f2(vd.cy + qH*0.44)}" font-size="13" font-weight="600" fill="#334155" text-anchor="middle" letter-spacing="1">${vd.label} (${scaleText})</text>`);
 }
 
 // ISO / ANSI Title Block (bottom-right)
 const tbX = innerR - tbW, tbY = innerB - tbH;
-lines.push(`    <rect x="${f2(tbX)}" y="${f2(tbY)}" width="${f2(tbW)}" height="${f2(tbH)}" fill="#F8FAFC" stroke="#0F172A" stroke-width="2"/>`);
-lines.push(`    <line x1="${f2(tbX)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(innerR)}" y2="${f2(tbY + tbH*0.45)}" stroke="#0F172A" stroke-width="1.2"/>`);
-lines.push(`    <line x1="${f2(tbX)}" y1="${f2(tbY + tbH*0.74)}" x2="${f2(innerR)}" y2="${f2(tbY + tbH*0.74)}" stroke="#0F172A" stroke-width="1"/>`);
-lines.push(`    <line x1="${f2(tbX + tbW*0.36)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.36)}" y2="${f2(tbY + tbH*0.74)}" stroke="#0F172A" stroke-width="1"/>`);
-lines.push(`    <line x1="${f2(tbX + tbW*0.68)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.68)}" y2="${f2(innerB)}" stroke="#0F172A" stroke-width="1"/>`);
+frameLines.push(`    <rect x="${f2(tbX)}" y="${f2(tbY)}" width="${f2(tbW)}" height="${f2(tbH)}" fill="#F8FAFC" stroke="#0F172A" stroke-width="2"/>`);
+frameLines.push(`    <line x1="${f2(tbX)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(innerR)}" y2="${f2(tbY + tbH*0.45)}" stroke="#0F172A" stroke-width="1.2"/>`);
+frameLines.push(`    <line x1="${f2(tbX)}" y1="${f2(tbY + tbH*0.74)}" x2="${f2(innerR)}" y2="${f2(tbY + tbH*0.74)}" stroke="#0F172A" stroke-width="1"/>`);
+frameLines.push(`    <line x1="${f2(tbX + tbW*0.36)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.36)}" y2="${f2(tbY + tbH*0.74)}" stroke="#0F172A" stroke-width="1"/>`);
+frameLines.push(`    <line x1="${f2(tbX + tbW*0.68)}" y1="${f2(tbY + tbH*0.45)}" x2="${f2(tbX + tbW*0.68)}" y2="${f2(innerB)}" stroke="#0F172A" stroke-width="1"/>`);
 
-lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + 20)}" font-size="10" fill="#64748B">TITLE / PART</text>`);
-lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + 46)}" font-size="18" font-weight="700" fill="#0F172A">${esc(CONFIG.docTitle)}</text>`);
-lines.push(`    <text x="${f2(innerR - 14)}" y="${f2(tbY + 44)}" font-size="12" font-weight="600" fill="#334155" text-anchor="end">${CONFIG.sheetLabel}</text>`);
+frameLines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + 20)}" font-size="10" fill="#64748B">TITLE / PART</text>`);
+frameLines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + 46)}" font-size="18" font-weight="700" fill="#0F172A">${esc(CONFIG.docTitle)}</text>`);
+frameLines.push(`    <text x="${f2(innerR - 14)}" y="${f2(tbY + 44)}" font-size="12" font-weight="600" fill="#334155" text-anchor="end">${CONFIG.sheetLabel}</text>`);
 
-lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.45 + 16)}" font-size="9" fill="#64748B">PROJECTION</text>`);
-lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.45 + 34)}" font-size="11" font-weight="600" fill="#0F172A">${projLabel}</text>`);
+frameLines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.45 + 16)}" font-size="9" fill="#64748B">PROJECTION</text>`);
+frameLines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.45 + 34)}" font-size="11" font-weight="600" fill="#0F172A">${projLabel}</text>`);
 
-lines.push(`    <text x="${f2(tbX + tbW*0.36 + 12)}" y="${f2(tbY + tbH*0.45 + 16)}" font-size="9" fill="#64748B">SCALE</text>`);
-lines.push(`    <text x="${f2(tbX + tbW*0.36 + 12)}" y="${f2(tbY + tbH*0.45 + 34)}" font-size="13" font-weight="700" fill="#0F172A">${scaleText}</text>`);
+frameLines.push(`    <text x="${f2(tbX + tbW*0.36 + 12)}" y="${f2(tbY + tbH*0.45 + 16)}" font-size="9" fill="#64748B">SCALE</text>`);
+frameLines.push(`    <text x="${f2(tbX + tbW*0.36 + 12)}" y="${f2(tbY + tbH*0.45 + 34)}" font-size="13" font-weight="700" fill="#0F172A">${scaleText}</text>`);
 
-lines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.45 + 16)}" font-size="9" fill="#64748B">UNITS / BODIES</text>`);
-lines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.45 + 34)}" font-size="11" font-weight="600" fill="#0F172A">MM · ${bodyIds.length} BODIES</text>`);
+frameLines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.45 + 16)}" font-size="9" fill="#64748B">UNITS / BODIES</text>`);
+frameLines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.45 + 34)}" font-size="11" font-weight="600" fill="#0F172A">MM · ${bodyIds.length} BODIES</text>`);
 
-lines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.74 + 26)}" font-size="11" fill="#334155">BBOX: ${dimStr}</text>`);
-lines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.74 + 26)}" font-size="10" fill="#64748B">PLASTILINE · PARASOLID</text>`);
-lines.push(`  </g>`);
+frameLines.push(`    <text x="${f2(tbX + 14)}" y="${f2(tbY + tbH*0.74 + 26)}" font-size="11" fill="#334155">BBOX: ${dimStr}</text>`);
+frameLines.push(`    <text x="${f2(tbX + tbW*0.68 + 12)}" y="${f2(tbY + tbH*0.74 + 26)}" font-size="10" fill="#64748B">PLASTILINE · PARASOLID</text>`);
+frameLines.push(`  </g>`);
+const frameSvg = frameLines.join("\n");
+
+const lines = [];
+lines.push(`<!-- PLASTILINE_NATIVE_HLR --><!-- PLASTILINE_OUTER_V2 -->`);
+lines.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`);
+lines.push(`  <rect id="Canvas_Background" x="0" y="0" width="${W}" height="${H}" fill="#FFFFFF"/>`);
+lines.push(frameSvg);
 
 const colSil    = "#09090B";
 const colInner  = "#18181B";
@@ -4088,7 +4222,6 @@ const emitGroup = (id, arr, stroke, width, dash, allowCol) => {
   lines.push(`  </g>`);
 };
 
-// Bottom-to-top in SVG / Affinity: 00_Sheet_Frame -> 01_Silhouette (bottom) -> 04_Hidden_Dashed -> 03_Smooth_Tangent -> 02_Sharp_Edges (top)
 emitGroup("01_Silhouette", svgPaths.silhouette, colSil, CONFIG.style.silhouetteStroke, null, false);
 emitGroup("04_Hidden_Dashed", svgPaths.hidden, colHid, CONFIG.hidden.strokeWidth, `${CONFIG.hidden.dashLength.toFixed(1)} ${CONFIG.hidden.dashGap.toFixed(1)}`, true);
 emitGroup("03_Smooth_Tangent", svgPaths.smooth, colInner, innerStrokeW, null, true);
@@ -4104,6 +4237,8 @@ return {
     bboxMm: [+(sizeX*1000).toFixed(2), +(sizeY*1000).toFixed(2), +(sizeZ*1000).toFixed(2)],
   },
   svg: lines.join("\n"),
+  frameSvg,
+  subViews: viewResults,
   preview,
 };
 "##;

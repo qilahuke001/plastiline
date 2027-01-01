@@ -3139,9 +3139,60 @@ mod tests {
 
         let text_cnt = svg_mono.matches("<text ").count();
         let pos_frame = svg_mono.find("id=\"00_Sheet_Frame\"").expect("missing 00_Sheet_Frame");
-        let pos_sil = svg_mono.find("id=\"01_Silhouette\"").expect("missing 01_Silhouette");
-        let pos_sharp = svg_mono.find("id=\"02_Sharp_Edges\"").expect("missing 02_Sharp_Edges");
-        assert!(pos_frame < pos_sil && pos_sil < pos_sharp, "expected order 00_Sheet_Frame < 01_Silhouette < 02_Sharp_Edges");
+        let pos_views = svg_mono.find("id=\"PLASTILINE_Sheet_Views\"").expect("missing PLASTILINE_Sheet_Views");
+        assert!(pos_frame < pos_views, "expected 00_Sheet_Frame before PLASTILINE_Sheet_Views");
+        assert_eq!(snap.sub_views.len(), 4, "expected 4 engineering sub_views, got {}", snap.sub_views.len());
+
+        for expected_vid in ["View_Front", "View_Left", "View_Top", "View_Isometric"] {
+            assert!(
+                svg_mono.contains(&format!("id=\"{}\"", expected_vid)),
+                "missing nested view group {}",
+                expected_vid
+            );
+        }
+
+        // Verify each sub-view has exactly 1 closed outer silhouette curve with 0 open breaks
+        for sv in &snap.sub_views {
+            let cont = measure_silhouette_continuity(&sv.layers);
+            println!(
+                "  SUB_VIEW {:<15} | sil={} sharp={} smooth={} | sil_polylines={} open_breaks={}",
+                sv.name,
+                sv.layers.silhouette.len(),
+                sv.layers.sharp.len(),
+                sv.layers.smooth.len(),
+                cont.sil_polylines,
+                cont.open_breaks
+            );
+            assert_eq!(
+                sv.layers.silhouette.len(),
+                1,
+                "view {} should have 1 merged closed silhouette, got {}",
+                sv.name,
+                sv.layers.silhouette.len()
+            );
+            let ring = &sv.layers.silhouette[0];
+            assert!(ring.len() >= 4, "view {} silhouette ring too short", sv.name);
+            let first = ring.first().unwrap();
+            let last = ring.last().unwrap();
+            let close_dist = ((first[0] - last[0]).powi(2) + (first[1] - last[1]).powi(2)).sqrt();
+            assert!(close_dist < 1e-3, "view {} silhouette ring not closed: dist={}", sv.name, close_dist);
+            assert_eq!(cont.open_breaks, 0, "view {} has {} open breaks", sv.name, cont.open_breaks);
+        }
+
+        // Verify SVG structure: 4 01_Silhouette groups, each with 1 closed Z path, and 01 before 02
+        let sil_groups: Vec<&str> = svg_mono.split("id=\"01_Silhouette\"").skip(1).collect();
+        assert_eq!(sil_groups.len(), 4, "expected 4 01_Silhouette groups in SVG, got {}", sil_groups.len());
+        for (idx, chunk) in sil_groups.iter().enumerate() {
+            let end_g = chunk.find("</g>").expect("unclosed 01_Silhouette group");
+            let body = &chunk[..end_g];
+            let p_cnt = body.matches("<path ").count();
+            let z_cnt = body.matches("Z\"").count();
+            assert_eq!(p_cnt, 1, "view #{} 01_Silhouette expected 1 <path>, got {}", idx, p_cnt);
+            assert_eq!(z_cnt, 1, "view #{} 01_Silhouette expected 1 closed Z path, got {}", idx, z_cnt);
+            let next_sharp = chunk.find("id=\"02_Sharp_Edges\"").expect("missing 02_Sharp_Edges after 01_Silhouette");
+            assert!(end_g < next_sharp, "view #{} expected 01_Silhouette before 02_Sharp_Edges", idx);
+        }
+
         assert!(text_cnt >= 20, "expected >= 20 <text> labels in ISO A4 sheet, got {}", text_cnt);
         assert!(svg_mono.contains(">ISO A4</text>"));
         assert!(svg_mono.contains("TITLE / PART"));
@@ -3153,8 +3204,8 @@ mod tests {
         let col_strokes = svg_col.matches(" stroke=\"#").count();
         let mono_strokes = svg_mono.matches(" stroke=\"#").count();
         println!(
-            "ISO_A4 SHEET OK in {} ms | <text> count={} | mono_strokes={} | col_strokes={} | bytes={}",
-            ms, text_cnt, mono_strokes, col_strokes, svg_mono.len()
+            "ISO_A4 SHEET OK in {} ms | sub_views={} | <text> count={} | mono_strokes={} | col_strokes={} | bytes={}",
+            ms, snap.sub_views.len(), text_cnt, mono_strokes, col_strokes, svg_mono.len()
         );
         if let Ok(out_dir) = std::env::var("PLASTILINE_TEST_OUT") {
             let dir = PathBuf::from(out_dir);
